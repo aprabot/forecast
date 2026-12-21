@@ -110,8 +110,8 @@ def grain_section(title, desc, df, mult):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default=os.path.join(HERE, "backtest_2025.tsv"))
-    ap.add_argument("--output", default=os.path.join(HERE, "wape_report.html"))
+    ap.add_argument("--input", default=os.path.join(HERE, "outputs", "backtest_2025.tsv"))
+    ap.add_argument("--output", default=os.path.join(HERE, "outputs", "wape_report.html"))
     ap.add_argument("--peak-quantile", type=float, default=0.90,
                     help="Peak = actual in the top (1-q) of the group (default 0.90 = busiest decile)")
     ap.add_argument("--top-asins", type=int, default=None,
@@ -125,7 +125,9 @@ def main():
     q = args.peak_quantile
     pct = f"{(1-q)*100:.0f}%"
 
-    df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"])
+    df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"],
+                     dtype={"postal_code": str})
+    df = df.rename(columns={"SKU": "ASIN"})  # India client files label the product SKU
 
     top_asins = None
     if args.top_asins:

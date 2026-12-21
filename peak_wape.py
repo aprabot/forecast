@@ -10,7 +10,7 @@ both the native SKU-ZIP grain and the SKU (ASIN x day) grain.
 Usage:
     python peak_wape.py                     # default mult=2.0
     python peak_wape.py --mult 1.5
-    python peak_wape.py --input backtest_2025.tsv
+    python peak_wape.py --input outputs/backtest_2025.tsv
 """
 import argparse
 import os
@@ -60,12 +60,14 @@ def run_grain(df, grain_name):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default=os.path.join(HERE, "backtest_2025.tsv"))
+    ap.add_argument("--input", default=os.path.join(HERE, "outputs", "backtest_2025.tsv"))
     ap.add_argument("--mult", type=float, default=2.0,
                     help="Peak if actual >= mult * series mean daily demand")
     args = ap.parse_args()
 
-    df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"])
+    df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"],
+                     dtype={"postal_code": str})
+    df = df.rename(columns={"SKU": "ASIN"})  # India client files label the product SKU
 
     # Per-series mean daily demand over the backtest window (actuals only).
     series_mean = df.groupby(KEY)["actual_units"].transform("mean")

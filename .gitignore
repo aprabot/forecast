@@ -1,4 +1,23 @@
 .venv/
 __pycache__/
 *.pyc
+*.egg-info/
 .DS_Store
+*.xlsx
+
+# Private client data and anything derived from it — never commit
+data/client/
+data/external/weather_*
+data/external/aqi_*
+forecast_runs/
+outputs/*
+# legacy US-pipeline outputs that are already tracked
+!outputs/backtest_2025.tsv
+!outputs/backtest_2025.meta.json
+!outputs/wape_report.html
+data/external/geonames_in/
+
+# Internal notes with client business details (the GitHub repos are public)
+reports/
+research_notes/
+build_inventory_opening.py
