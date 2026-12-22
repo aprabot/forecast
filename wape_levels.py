@@ -40,7 +40,8 @@ def report(df, group, label):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", default=os.path.join(HERE, "outputs", "backtest.tsv"))
+    ap.add_argument("--input", default=os.path.join(HERE, "outputs", "backtest_2025.tsv"),
+                    help="Backtest TSV (default: the tracked sample)")
     args = ap.parse_args()
 
     df = pd.read_csv(args.input, sep="\t", parse_dates=["ship_day"])

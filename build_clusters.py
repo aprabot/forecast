@@ -62,7 +62,7 @@ def demand_class(units: np.ndarray) -> str:
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--sales", default=os.path.join(HERE, "data", "client", "sku_site.tsv"),
+    ap.add_argument("--sales", default=os.path.join(HERE, "data", "client", "sku_site_day.tsv"),
                     help="SKU x site sales (postal_code = site), as built by baseline.py")
     ap.add_argument("--product-master",
                     default=os.path.join(HERE, "data", "client", "product_master.tsv"))
