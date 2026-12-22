@@ -89,5 +89,32 @@ class RollingFeatureTests(unittest.TestCase):
         self.assertEqual(b["active_rate_7"].iloc[1:].tolist(), [0.0] * 4)
 
 
+class DeliveryFeatureTests(unittest.TestCase):
+    def setUp(self):
+        self.previous = forecast.USE_REC
+        forecast.USE_REC = True
+        self.calendar = forecast.load_holiday_calendar(HOLIDAYS)
+
+    def tearDown(self):
+        forecast.USE_REC = self.previous
+
+    def frame(self):
+        d = series(pd.date_range("2026-01-01", periods=6),
+                   target=[0.0, 2.0, 3.0, 1.0, 1.0, 0.0], rec=[0.0, 5.0, 0.0, 0.0, 4.0, 0.0])
+        d["rec_cum"], d["ship_cum"] = d["rec"].cumsum(), d[forecast.TARGET].cumsum()
+        return d
+
+    def test_values_and_no_look_ahead(self):
+        full = forecast.add_features(self.frame(), self.calendar)
+        self.assertEqual(full["rec_7"].tolist(), [0, 5, 5, 5, 9, 9])
+        self.assertEqual(full["days_since_rec"].tolist(), [60, 0, 1, 2, 0, 1])
+        # Received - shipped at the end of the previous day.
+        self.assertEqual(full["stock_proxy"].tolist()[1:], [0, 3, 0, -1, 2])
+        cols = forecast.REC_FEATS
+        for n in range(1, 6):
+            cut = forecast.add_features(self.frame().iloc[:n], self.calendar)
+            pd.testing.assert_frame_equal(cut[cols], full[cols].iloc[:n])
+
+
 if __name__ == "__main__":
     unittest.main()
