@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
+import baseline
 import forecast
 
 HOLIDAYS = str(Path(__file__).parent / "data" / "external" / "holiday.tsv")
@@ -115,6 +116,73 @@ class DeliveryFeatureTests(unittest.TestCase):
         for n in range(1, 6):
             cut = forecast.add_features(self.frame().iloc[:n], self.calendar)
             pd.testing.assert_frame_equal(cut[cols], full[cols].iloc[:n])
+
+
+class PlannedDeliveryTests(unittest.TestCase):
+    AS_OF = "2026-03-01"
+
+    def load(self, rows, horizon=28, columns=baseline.DELIVERY_COLS, lead_time_days=None):
+        sku_site = pd.DataFrame({"ship_day": ["2026-02-01", "2026-02-01", "2026-03-10"],
+                                 "SKU": ["A", "B", "C"], "postal_code": ["S1", "S2", "S1"]})
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "orders.tsv")
+            pd.DataFrame(rows, columns=columns).to_csv(path, sep="\t", index=False)
+            return baseline.load_planned_deliveries(path, self.AS_OF, horizon, sku_site,
+                                                    lead_time_days)
+
+    def test_future_deliveries_are_not_known_by_default(self):
+        args = baseline.forecast_args("r.tsv", "i.tsv")
+        self.assertEqual(args[args.index("--receipts-mode") + 1], "past")
+        self.assertEqual(args[args.index("--train-min-stock") + 1], "1")
+
+    def test_bad_orders_are_rejected(self):
+        good = ["2026-03-05", "S1", "A", "10"]
+        self.assertEqual(len(self.load([good])), 1)
+        for column, value in [(0, "05-03-2026"), (0, self.AS_OF), (1, "S9"), (2, ""),
+                              (3, "-1"), (3, "0"), (3, "many")]:
+            row = list(good)
+            row[column] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.load([good, row])
+
+    def test_orders_without_history_or_after_the_horizon_are_left_out(self):
+        # A never sold at S2, and C first sells after the as-of date.
+        plan = self.load([["2026-03-05", "S1", "A", "10"], ["2026-03-05", "S2", "A", "10"],
+                          ["2026-03-05", "S1", "C", "10"], ["2026-03-30", "S2", "B", "10"]])
+        self.assertEqual(plan["receipt_date"].tolist(), ["2026-03-05"])
+        self.assertEqual(plan["SKU"].tolist(), ["A"])
+
+    def test_arrival_is_estimated_from_the_order_date(self):
+        columns = baseline.DELIVERY_COLS + ["order_date"]
+        rows = [["", "S1", "A", "10", "2026-02-25"],             # estimated
+                ["2026-03-20", "S1", "A", "20", "2026-02-25"],   # a given arrival date wins
+                ["", "S1", "A", "30", "2026-02-01"]]             # overdue: left out
+        plan = self.load(rows, columns=columns, lead_time_days=14)
+        self.assertEqual(plan["receipt_date"].tolist(), ["2026-03-11", "2026-03-20"])
+        self.assertEqual(plan["units_received"].tolist(), ["10", "20"])
+        late_case = self.load(rows[:1], columns=columns, lead_time_days=18)
+        self.assertEqual(late_case["receipt_date"].tolist(), ["2026-03-15"])
+        only_order_date = self.load([["S1", "A", "10", "2026-02-25"]], columns=columns[1:],
+                                    lead_time_days=14)
+        self.assertEqual(only_order_date["receipt_date"].tolist(), ["2026-03-11"])
+
+    def test_missing_dates_or_lead_time_are_rejected(self):
+        columns = baseline.DELIVERY_COLS + ["order_date"]
+        with self.assertRaisesRegex(ValueError, "lead-time-days"):
+            self.load([["", "S1", "A", "10", "2026-02-25"]], columns=columns)
+        for receipt, order in [("", ""), ("", "25-02-2026"), ("soon", "2026-02-25")]:
+            with self.subTest(receipt=receipt, order=order), self.assertRaises(ValueError):
+                self.load([[receipt, "S1", "A", "10", order]], columns=columns, lead_time_days=14)
+
+    def test_orders_replace_later_rows_of_the_receipts_file(self):
+        plan = self.load([["2026-03-05", "S1", "A", "10"]])
+        with tempfile.TemporaryDirectory() as d:
+            receipts, out = os.path.join(d, "r.tsv"), os.path.join(d, "out.tsv")
+            pd.DataFrame([["2026-02-01", "S1", "A", "7"], ["2026-03-05", "S1", "A", "10"]],
+                         columns=baseline.DELIVERY_COLS).to_csv(receipts, sep="\t", index=False)
+            baseline.merge_deliveries(receipts, plan, self.AS_OF, out)
+            merged = pd.read_csv(out, sep="\t")
+        self.assertEqual(merged["units_received"].tolist(), [7, 10])
 
 
 class TrainMinStockTests(unittest.TestCase):
