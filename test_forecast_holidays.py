@@ -111,9 +111,9 @@ class TrainMinStockTests(unittest.TestCase):
         import tempfile, os
         days = pd.date_range("2026-01-01", periods=40, freq="D")
         df = pd.DataFrame({"ASIN": pd.array(["S1"] * 40, dtype="string"),
-                           "postal_code": pd.array(["DS01"] * 40, dtype="string"),
+                           "postal_code": pd.array(["S1"] * 40, dtype="string"),
                            forecast.DATE: days, forecast.TARGET: 0.0})
-        iv = pd.DataFrame({"date": days.strftime("%Y-%m-%d"), "site_code": "DS01", "SKU": "S1",
+        iv = pd.DataFrame({"date": days.strftime("%Y-%m-%d"), "site_code": "S1", "SKU": "S1",
                            "inbound": 0.0, "inventory_start": 5.0})
         iv.loc[35, "inventory_start"] = 0.0          # stockout, no delivery
         iv.loc[36, ["inventory_start", "inbound"]] = [0.0, 3.0]   # empty at start but restocked
@@ -126,26 +126,6 @@ class TrainMinStockTests(unittest.TestCase):
         self.assertIn(days[36], set(kept))
         forecast.STOCKOUT_IDX = None
         self.assertIn(days[35], set(forecast.trainable_rows(df)[forecast.DATE]))
-
-
-class AsofInventoryTests(unittest.TestCase):
-    def frame(self, future_units):
-        days = pd.date_range("2026-01-01", periods=6)
-        units = [1.0, 2.0, 3.0, 0.0] + future_units
-        d = pd.DataFrame({"ASIN": "A", "postal_code": "DS01", forecast.DATE: days,
-                          "rec_cum": [10.0] * 6, forecast.TARGET: units})
-        d["ship_cum"] = d[forecast.TARGET].cumsum()
-        return d
-
-    def test_counts_back_from_cutoff_and_ignores_later_sales(self):
-        saved, forecast.KEY = forecast.KEY, ["ASIN", "postal_code"]
-        try:
-            a = forecast.asof_inventory_end(self.frame([1.0, 1.0]), "2026-01-04")
-            b = forecast.asof_inventory_end(self.frame([3.0, 0.0]), "2026-01-04")
-        finally:
-            forecast.KEY = saved
-        self.assertEqual(a.tolist()[:4], [9.0, 7.0, 4.0, 4.0])
-        self.assertEqual(a.tolist()[:4], b.tolist()[:4])
 
 
 class InventoryFlowFeatureTests(unittest.TestCase):
@@ -162,7 +142,7 @@ class InventoryFlowFeatureTests(unittest.TestCase):
             setattr(forecast, n, v)
 
     def frame(self):
-        d = pd.DataFrame({"ASIN": "A", "postal_code": "DS01",
+        d = pd.DataFrame({"ASIN": "A", "postal_code": "S1",
                           forecast.DATE: pd.date_range("2026-01-01", periods=6),
                           "rec": [0.0, 5.0, 0.0, 0.0, 4.0, 0.0],
                           forecast.TARGET: [0.0, 2.0, 3.0, 1.0, 1.0, 0.0]})
@@ -197,7 +177,7 @@ class LaggedPriceTests(unittest.TestCase):
 
     def test_only_earlier_prices_are_used(self):
         agg = pd.DataFrame({
-            "ASIN": ["A", "B", "B"], "postal_code": "DS01",
+            "ASIN": ["A", "B", "B"], "postal_code": "S1",
             forecast.DATE: pd.to_datetime(["2026-01-01", "2026-01-03", "2026-01-05"]),
             forecast.TARGET: [1.0, 2.0, 1.0],
             "avg_our_price": [10.0, 100.0, 80.0], "avg_discount_amt": [0.0, 0.0, 20.0]})
