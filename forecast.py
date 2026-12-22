@@ -7,7 +7,7 @@ Pipeline
 1. Load shipment-level data and aggregate to ASIN x postal_code x ship_day.
 2. Densify each series onto a full daily calendar (zero-fill no-ship days)
    so lag/rolling features and intermittency are represented correctly.
-3. Engineer lag, rolling-window, calendar, trend, and price features.
+3. Engineer lag, rolling-window, calendar and trend features.
 4. Train a single GLOBAL LightGBM regressor across all series.
 5. Backtest with a time-based holdout and compare against
    Seasonal-Naive (lag-7) and Croston/TSB baselines.
@@ -24,7 +24,7 @@ seasonality through engineered features. See README docstring for rationale.
 Usage
 -----
     python forecast.py --input /Users/apurv/Downloads/With_Price.tsv
-    python forecast.py --input ... --horizon 28 --no-price
+    python forecast.py --input ... --horizon 28
 """
 
 from __future__ import annotations
@@ -68,36 +68,12 @@ HOLIDAY_COLS = ["is_holiday", "is_holiday_eve", "is_holiday_next",
                 "days_to_holiday", "days_from_holiday",
                 "is_golden_week", "is_obon", "is_year_end_new_year"]
 
-# Peak-anticipation feature names. Created in add_features when their inputs
-# are present; feature_columns includes only those actually built. These target
-# the high-demand contexts the model was found to under-forecast.
-PEAK_COLS = ["burstiness", "discount_frac", "discount_vs_tr28", "deep_promo",
-             "promo_x_weekend", "promo_x_holiday_eve", "promo_x_hot",
-             "hot_x_weekend"]
 
 
 # --------------------------------------------------------------------------- #
 # 1. Load & aggregate
 # --------------------------------------------------------------------------- #
-def load_ad_spend_calendar(path: str) -> pd.DataFrame:
-    """Parses a --ad-spend TSV (ASIN/asin, postal_code, ship_day, ad_spend_yen)
-    — same column-normalization as the --future-prices loader in main(), kept
-    as its own function since this file is read twice (once to merge into the
-    historical training frame as a real feature, once as part of the forward
-    price_calendar for the recursive forecast)."""
-    adx = pd.read_csv(path, sep="\t", dtype={"asin": "string", "postal_code": "string", "ASIN": "string"})
-    adx.columns = [c.strip() for c in adx.columns]
-    if "asin" in adx.columns and "ASIN" not in adx.columns:
-        adx = adx.rename(columns={"asin": "ASIN"})
-    adx[DATE] = pd.to_datetime(adx["ship_day"], errors="coerce").dt.normalize()
-    for c in KEY:
-        adx[c] = adx[c].astype("string").str.strip()
-    adx["ad_spend_yen"] = pd.to_numeric(adx["ad_spend_yen"], errors="coerce")
-    adx = adx.dropna(subset=[DATE] + KEY + ["ad_spend_yen"])
-    return adx[KEY + [DATE, "ad_spend_yen"]]
-
-
-def load_and_aggregate(input_path: str, use_price: bool) -> pd.DataFrame:
+def load_and_aggregate(input_path: str) -> pd.DataFrame:
     """Read shipment-level TSV and aggregate to ASIN x postal_code x day.
 
     If the file is already aggregated (has shipment_units), it is used as-is.
@@ -121,19 +97,9 @@ def load_and_aggregate(input_path: str, use_price: bool) -> pd.DataFrame:
     df = df.dropna(subset=[DATE] + KEY + [TARGET])
     df = df[(df["ASIN"] != "") & (df["postal_code"] != "") & (df[TARGET] > 0)]
 
-    agg_map = {TARGET: "sum"}
-    # Carry price/discount as demand drivers if present and requested.
-    price_cols = []
-    if use_price:
-        for c in ["avg_our_price", "avg_discount_amt"]:
-            if c in df.columns:
-                df[c] = pd.to_numeric(df[c], errors="coerce")
-                agg_map[c] = "mean"
-                price_cols.append(c)
-
-    agg = df.groupby(KEY + [DATE], as_index=False).agg(agg_map)
-    agg.attrs["price_cols"] = price_cols
-    print(f"[load] aggregated to {len(agg):,} rows | price features: {price_cols or 'none'}")
+    # Price columns are never used: they exist only on days with a sale, so they leak the target.
+    agg = df.groupby(KEY + [DATE], as_index=False).agg({TARGET: "sum"})
+    print(f"[load] aggregated to {len(agg):,} rows")
     return agg
 
 
@@ -142,7 +108,6 @@ def load_and_aggregate(input_path: str, use_price: bool) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 def densify(agg: pd.DataFrame) -> pd.DataFrame:
     """Reindex every series to the full daily calendar, zero-filling units."""
-    price_cols = agg.attrs.get("price_cols", [])
     start, end = agg[DATE].min(), agg[DATE].max()
     full_idx = pd.date_range(start, end, freq="D", name=DATE)
 
@@ -152,13 +117,9 @@ def densify(agg: pd.DataFrame) -> pd.DataFrame:
         g[TARGET] = g[TARGET].fillna(0.0)
         g["ASIN"] = asin
         g["postal_code"] = pc
-        if price_cols:
-            # Price persists on no-ship days; forward/back fill then default.
-            g[price_cols] = g[price_cols].ffill().bfill()
         frames.append(g.reset_index())
 
     dense = pd.concat(frames, ignore_index=True)
-    dense.attrs["price_cols"] = price_cols
     dense.attrs["origin"] = start
     print(f"[densify] {dense[KEY].drop_duplicates().shape[0]} series x "
           f"{full_idx.size} days = {len(dense):,} rows")
@@ -232,7 +193,6 @@ def _build_holiday_features(dates: pd.DatetimeIndex) -> pd.DataFrame:
 
 
 def add_features(dense: pd.DataFrame) -> pd.DataFrame:
-    price_cols = dense.attrs.get("price_cols", [])
     # Fixed trend origin so features computed on a small recursive buffer
     # match those computed on the full training frame.
     origin = dense.attrs.get("origin", dense[DATE].min())
@@ -280,43 +240,18 @@ def add_features(dense: pd.DataFrame) -> pd.DataFrame:
     hol = _build_holiday_features(df[DATE])
     df = df.merge(hol, on=DATE, how="left")
 
-    # --- Peak-anticipation features --------------------------------------- #
-    # Target the high-demand days the model under-forecasts. Drop any stale
-    # copies first so re-running on a feature frame stays clean.
-    df = df.drop(columns=[c for c in PEAK_COLS if c in df.columns])
-    # Demand burstiness: recent 7-day peak relative to 28-day level.
+    # Demand burstiness: recent 7-day peak relative to the 28-day level.
     df["burstiness"] = (df["roll_max_7"] + 1.0) / (df["roll_mean_28"] + 1.0)
-    if {"avg_discount_amt", "avg_our_price"}.issubset(df.columns):
-        disc = df["avg_discount_amt"].fillna(0.0)
-        price = df["avg_our_price"].astype(float)
-        # Promo depth: discount as a fraction of list (price + discount).
-        df["discount_frac"] = disc / (price.abs() + disc.abs() + 1e-6)
-        # Promo intensity: today's discount vs the series' trailing-28d discount.
-        tr_disc = (df.groupby(KEY, sort=False)["avg_discount_amt"]
-                   .shift(1).rolling(28, min_periods=1).mean().reset_index(drop=True))
-        df["discount_vs_tr28"] = (disc + 1.0) / (tr_disc.fillna(0.0) + 1.0)
-        df["deep_promo"] = (df["discount_frac"] >= 0.15).astype("int8")
-        # Interactions: promos amplify demand on weekends / holiday-eves / heat.
-        df["promo_x_weekend"] = df["discount_frac"] * df["is_weekend"]
-        df["promo_x_holiday_eve"] = df["discount_frac"] * df["is_holiday_eve"]
-        if "is_hot" in df.columns:
-            df["promo_x_hot"] = df["discount_frac"] * df["is_hot"].fillna(0.0)
-    if "is_hot" in df.columns:
-        df["hot_x_weekend"] = df["is_hot"].fillna(0.0) * df["is_weekend"]
-
     # Categorical keys for the global model.
     df["ASIN"] = df["ASIN"].astype("category")
     df["postal_code"] = df["postal_code"].astype("category")
 
-    df.attrs["price_cols"] = price_cols
     df.attrs["origin"] = origin
     return df
 
 
 def feature_columns(df: pd.DataFrame) -> list[str]:
-    price_cols = df.attrs.get("price_cols", [])
-    weather_cols = df.attrs.get("weather_cols", [])
-    feats = (
+    return (
         [f"lag_{l}" for l in LAGS]
         + [f"lag_{l}" for l in YEAR_LAGS]
         + ["ly_week_mean", "yoy_ratio"]
@@ -326,12 +261,9 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
         + [f"active_rate_{w}" for w in ROLL_WINDOWS]
         + ["dow", "is_weekend", "day", "month", "weekofyear", "dayofyear", "time_idx"]
         + HOLIDAY_COLS
-        + [c for c in PEAK_COLS if c in df.columns]
+        + ["burstiness"]
         + ["ASIN", "postal_code"]
-        + price_cols
-        + weather_cols
     )
-    return feats
 
 
 # --------------------------------------------------------------------------- #
@@ -385,34 +317,8 @@ def croston_tsb(series: np.ndarray, alpha=0.1, beta=0.1) -> float:
 # --------------------------------------------------------------------------- #
 # 4-5. Train + backtest
 # --------------------------------------------------------------------------- #
-# Runtime toggles (set from CLI in main()). Both default OFF: on this data
-# volume sample-weighting and monotone price/discount constraints each
-# regressed WAPE (they push the model to over-forecast), so they are opt-in.
-USE_WEIGHTS = False      # volume sample-weighting toward high-volume series
-USE_MONOTONE = False     # monotone: discount up -> demand up, price up -> down
-
-
-def _monotone_constraints(feats: list[str]) -> list[int]:
-    """+1 = non-decreasing in feature, -1 = non-increasing, 0 = unconstrained."""
-    pos = {"avg_discount_amt"}
-    neg = {"avg_our_price"}
-    return [1 if f in pos else (-1 if f in neg else 0) for f in feats]
-
-
-def _sample_weights(train_df: pd.DataFrame) -> np.ndarray:
-    """Per-row weight = series mean daily volume (sqrt-damped).
-
-    WAPE is volume-weighted, so steering training toward high-volume series
-    aligns the loss with the evaluation metric without letting a few huge
-    series dominate entirely (sqrt damping)."""
-    series_mean = train_df.groupby(KEY)[TARGET].transform("mean")
-    w = np.sqrt(series_mean.to_numpy() + 1e-6)
-    # Normalize to mean 1 for stable learning rates.
-    return w / w.mean()
-
-
-def lgb_params(monotone=None) -> dict:
-    p = dict(
+def lgb_params() -> dict:
+    return dict(
         objective="tweedie",          # handles non-negative, zero-inflated counts
         tweedie_variance_power=1.2,
         metric="mae",
@@ -426,31 +332,22 @@ def lgb_params(monotone=None) -> dict:
         num_threads=0,
         verbose=-1,
     )
-    if monotone is not None and any(monotone):
-        p["monotone_constraints"] = monotone
-        p["monotone_constraints_method"] = "advanced"
-    return p
 
 
 def train_lgb(train_df, feats, valid_df=None, num_boost_round=1500):
-    monotone = _monotone_constraints(feats) if USE_MONOTONE else None
-    weights = _sample_weights(train_df) if USE_WEIGHTS else None
     dtrain = lgb.Dataset(train_df[feats], label=train_df[TARGET],
-                         weight=weights,
                          categorical_feature=["ASIN", "postal_code"],
                          free_raw_data=False)
     callbacks = [lgb.log_evaluation(period=0)]
     valid_sets = [dtrain]
     if valid_df is not None:
-        vweights = _sample_weights(valid_df) if USE_WEIGHTS else None
         dvalid = lgb.Dataset(valid_df[feats], label=valid_df[TARGET],
-                             weight=vweights,
                              reference=dtrain,
                              categorical_feature=["ASIN", "postal_code"],
                              free_raw_data=False)
         valid_sets.append(dvalid)
         callbacks.append(lgb.early_stopping(stopping_rounds=100, verbose=False))
-    model = lgb.train(lgb_params(monotone), dtrain, num_boost_round=num_boost_round,
+    model = lgb.train(lgb_params(), dtrain, num_boost_round=num_boost_round,
                       valid_sets=valid_sets, callbacks=callbacks)
     return model
 
@@ -469,7 +366,7 @@ BUFFER_DAYS = max(LAGS + YEAR_LAGS) + max(ROLL_WINDOWS) + 5  # history for featu
 # Measured directly (2026-09-04) by truncating With_Price.tsv to
 # 2024-12-31 and calling forecast_future() for the next 365 days — i.e.
 # reproducing forecast_future()'s exact handicap (trained on everything
-# available, no future price/weather calendar, single uninterrupted
+# available, no future calendar of known inputs, single uninterrupted
 # recursive walk) — then scoring that forecast against the real, known
 # 2025 actuals it never saw. Result (month of horizon -> actual/forecast):
 # month 1 needed the least correction (+24%), growing to a plateau around
@@ -478,9 +375,6 @@ BUFFER_DAYS = max(LAGS + YEAR_LAGS) + max(ROLL_WINDOWS) + 5  # history for featu
 # (217 heterogeneous, sometimes-lumpy series x lands-on-a-given-day) for a
 # per-day lookup to be anything but overfit to that noise.
 #
-# Only valid for the "no real future exogenous data" case this was measured
-# under — see forecast_future()'s own calibrate handling for why it's
-# skipped whenever a real --future-prices calendar is supplied instead.
 # Re-measure periodically as the underlying data/features drift (rerun the
 # same truncate-and-score methodology) rather than assuming this stays
 # accurate indefinitely.
@@ -489,8 +383,7 @@ MONTHLY_BIAS_CURVE = [1.239, 1.306, 1.316, 1.346, 1.479,
 
 
 def recursive_forecast(model, dense_history, feats, start_day, end_day,
-                       best_iter, future_price=None, price_calendar=None,
-                       explain=False, calibrate_factor=1.0):
+                       best_iter, explain=False, calibrate_factor=1.0):
     """Roll the model forward day-by-day from start_day..end_day inclusive.
 
     Each day's prediction is written back into the history so it feeds the
@@ -547,27 +440,12 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
     ...]}}. `units` is that row's own predicted volume (see note above on
     why it's needed to aggregate pct_effect across postal codes correctly).
     """
-    price_cols = dense_history.attrs.get("price_cols", [])
-    weather_cols = dense_history.attrs.get("weather_cols", [])
-    exog_cols = price_cols + weather_cols
     origin = dense_history.attrs.get("origin", dense_history[DATE].min())
     keys = dense_history[KEY].drop_duplicates().reset_index(drop=True)
     explain_out = {} if explain else None
 
     # Seed the working buffer with the tail of real history before start_day.
     buf = dense_history[dense_history[DATE] >= start_day - pd.Timedelta(days=BUFFER_DAYS)].copy()
-
-    # Fallback for future rows: last-known exog value per series (carry forward).
-    if exog_cols and future_price is None:
-        future_price = (dense_history.sort_values(DATE).groupby(KEY)[exog_cols]
-                        .last().to_dict("index"))
-    # Known covariate calendar (actual/planned price + actual weather) by day:
-    # {Timestamp -> DataFrame[KEY + cal_cols]}.
-    price_by_day, cal_cols = {}, []
-    if exog_cols and price_calendar is not None:
-        cal_cols = [c for c in exog_cols if c in price_calendar.columns]
-        price_by_day = {ts: sub[KEY + cal_cols]
-                        for ts, sub in price_calendar.groupby(DATE)}
 
     # calibrate_factor may be a flat float or a per-horizon-day sequence
     # (see docstring) — normalize lookup into one closure either way.
@@ -584,22 +462,7 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
         block = keys.copy()
         block[DATE] = day
         block[TARGET] = np.nan
-        if exog_cols:
-            # Start from last-known value (carry-forward fallback).
-            for c in exog_cols:
-                block[c] = [future_price.get((a, p), {}).get(c, np.nan)
-                            for a, p in zip(block["ASIN"], block["postal_code"])]
-            # Override with the day's known covariate values where available.
-            pday = price_by_day.get(day)
-            if pday is not None:
-                block = block.merge(pday, on=KEY, how="left", suffixes=("", "_plan"))
-                for c in cal_cols:
-                    pc = f"{c}_plan"
-                    if pc in block.columns:
-                        block[c] = block[pc].combine_first(block[c])
-                        block = block.drop(columns=[pc])
         buf = pd.concat([buf, block], ignore_index=True)
-        buf.attrs["price_cols"] = price_cols
         buf.attrs["origin"] = origin
 
         fe = add_features(buf)
@@ -670,8 +533,7 @@ def _metric_table(y_true, preds: dict):
               f"{rmse(y_true, pred):>9.3f}{bias(y_true, pred):>9.3f}")
 
 
-def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices=False,
-                    calibrate=False):
+def backtest_period(df, feats, train_end, out_path, refresh_days=0, calibrate=False):
     """Train on data <= train_end, forecast every day after it, and score
     against held-out actuals (e.g. train 2023-24, test all 2025).
 
@@ -700,27 +562,12 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
     model = train_lgb(tr, feats, val)
     best_iter = model.best_iteration or model.current_iteration()
 
-    base_attrs = {"price_cols": df.attrs.get("price_cols", []),
-                  "weather_cols": df.attrs.get("weather_cols", []),
-                  "origin": df.attrs.get("origin", df[DATE].min())}
-    price_cols = df.attrs.get("price_cols", [])
-    weather_cols = df.attrs.get("weather_cols", [])
-
-    # Covariate calendar: weather is always supplied as a known signal (we have
-    # the historical actuals); price is supplied only with --known-prices,
-    # otherwise it is carried forward flat.
-    cal_cols = list(weather_cols)
-    if known_prices and price_cols:
-        cal_cols += price_cols
-    price_cal = test[KEY + [DATE] + cal_cols].copy() if cal_cols else None
-    if cal_cols:
-        print(f"[backtest] known covariate calendar: {cal_cols}")
+    base_attrs = {"origin": df.attrs.get("origin", df[DATE].min())}
 
     if not refresh_days:
         hist = df[df[DATE] <= train_end].copy()
         hist.attrs.update(base_attrs)
-        fc, _ = recursive_forecast(model, hist, feats, test_start, test_end, best_iter,
-                                   price_calendar=price_cal)
+        fc, _ = recursive_forecast(model, hist, feats, test_start, test_end, best_iter)
     else:
         # Walk origins through the test window, re-seeding lags with actuals.
         chunks = []
@@ -730,8 +577,7 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
             block_end = min(origin + pd.Timedelta(days=refresh_days - 1), test_end)
             seed = df[df[DATE] < origin].copy()      # ACTUALS up to this origin
             seed.attrs.update(base_attrs)
-            bf, _ = recursive_forecast(model, seed, feats, origin, block_end,
-                                       best_iter, price_calendar=price_cal)
+            bf, _ = recursive_forecast(model, seed, feats, origin, block_end, best_iter)
             raw_sum = float(bf["forecast_units"].sum())
             # Rolling calibration: scale by the bias seen on already-realized
             # blocks only (leakage-free — uses past actuals, like real ops).
@@ -816,10 +662,7 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, known_prices
         "test_end": str(test_end.date()),
         "mode": mode,
         "refresh_days": refresh_days,
-        "known_prices": bool(known_prices and price_cols),
         "calibrate": bool(calibrate),
-        "price_cols": price_cols,
-        "weather_cols": weather_cols,
         # Lets a later --forecast-future-only invocation (e.g. a dedicated
         # --explain pass) pass --best-iter <this value> to reuse the same
         # refit-on-all-data model this run already produced, instead of
@@ -854,15 +697,9 @@ def backtest_trailing(df, feats, backtest_days):
 # --------------------------------------------------------------------------- #
 # 6. Recursive forward forecast (future, beyond all data)
 # --------------------------------------------------------------------------- #
-def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None,
+def forecast_future(df, feats, horizon, best_iter, out_path,
                     explain=False, explain_path=None, calibrate=False):
     """Refit on all history, then roll forward `horizon` days recursively.
-
-    price_calendar (optional): known/planned price+discount rows for dates
-    within the forward horizon, same shape backtest_period() already builds
-    for its own known-prices mode (KEY + ship_day + avg_our_price/
-    avg_discount_amt). Without it, recursive_forecast() carries the last
-    historical value forward flat for the whole horizon.
 
     explain (optional): also compute and write real per-feature contribution
     data (top 5 per SKU x postal_code x day) to explain_path — see
@@ -871,12 +708,8 @@ def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None
     would multiply the already-real cost of this by ~10x for no proven need.
 
     calibrate (optional): apply MONTHLY_BIAS_CURVE (see its own module-level
-    docstring for what it corrects and how it was measured) to every day of
-    this call's recursive walk, indexed by month-of-horizon. Skipped even
-    when True if price_calendar is given — a real future price/discount
-    plan changes the model's information enough that the curve (measured
-    with no such plan) no longer applies; use it un-recalibrated in that
-    case rather than apply a correction measured for a different situation.
+    comment for what it corrects and how it was measured) to every day of
+    this call's recursive walk, indexed by month-of-horizon.
     """
     train_full = df.dropna(subset=[f"lag_{max(LAGS)}"])
     model = train_lgb(train_full, feats, valid_df=None,
@@ -884,7 +717,7 @@ def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None
     last_day = df[DATE].max()
 
     calibrate_factor = 1.0
-    if calibrate and price_calendar is None:
+    if calibrate:
         # One MONTHLY_BIAS_CURVE value per ~30-day bucket of the horizon,
         # reused (via recursive_forecast()'s "past the end" clamp) for any
         # day beyond the last bucket.
@@ -892,14 +725,11 @@ def forecast_future(df, feats, horizon, best_iter, out_path, price_calendar=None
                             for d in range(horizon)]
         print(f"[forecast] applying MONTHLY_BIAS_CURVE ({calibrate_factor[0]:.3f} -> "
               f"{calibrate_factor[-1]:.3f} over the horizon) to the forward forecast")
-    elif calibrate and price_calendar is not None:
-        print("[forecast] --calibrate requested but a --future-prices calendar was "
-              "supplied — skipping MONTHLY_BIAS_CURVE (measured without one, doesn't apply here)")
 
     fc, explain_data = recursive_forecast(model, df, feats,
                             last_day + pd.Timedelta(days=1),
                             last_day + pd.Timedelta(days=horizon), best_iter,
-                            price_calendar=price_calendar, explain=explain,
+                            explain=explain,
                             calibrate_factor=calibrate_factor)
     fc = fc.sort_values(KEY + [DATE])
     fc["forecast_units"] = fc["forecast_units"].round(2)
@@ -929,34 +759,13 @@ def main():
                     help="Forecast horizon in days")
     ap.add_argument("--backtest-days", type=int, default=DEFAULT_BACKTEST_DAYS,
                     help="Holdout window length for backtest")
-    ap.add_argument("--no-price", action="store_true",
-                    help="Ignore price/discount columns as features")
     ap.add_argument("--train-end", default=None,
                     help="Train on data <= this date, recursively backtest all "
                          "data after it (e.g. 2024-12-31 to backtest 2025). "
                          "When set, overrides the trailing --backtest-days mode.")
-    ap.add_argument("--forecast-future", action="store_true",
-                    help="Also refit on ALL data and forecast --horizon days beyond it")
     ap.add_argument("--refresh-days", type=int, default=0,
                     help="Rolling-origin re-seed cadence for --train-end backtest "
                          "(e.g. 28). 0 = single-shot recursive over the whole horizon.")
-    ap.add_argument("--known-prices", action="store_true",
-                    help="Feed actual test-period prices as a known promo calendar "
-                         "during the --train-end backtest (instead of flat carry-forward).")
-    ap.add_argument("--weather", default=None,
-                    help="Path to weather TSV (postal_code, ship_day, temp_*, precip_mm, "
-                         "is_hot, is_cold) to add as exogenous signals. See fetch_weather.py.")
-    ap.add_argument("--future-prices", default=None,
-                    help="Path to a TSV of known/planned price+discount rows for dates within "
-                         "the --forecast-future horizon (ASIN/asin, postal_code, ship_day, and "
-                         "avg_our_price and/or avg_discount_amt). Without this, the forward "
-                         "forecast carries the last historical price/discount forward flat.")
-    ap.add_argument("--weights", action="store_true",
-                    help="Enable volume sample-weighting during training "
-                         "(off by default; regressed WAPE on this data).")
-    ap.add_argument("--monotone", action="store_true",
-                    help="Enable monotone price/discount constraints "
-                         "(off by default; regressed WAPE on this data).")
     ap.add_argument("--calibrate", action="store_true",
                     help="Rolling leakage-free bias correction: scale each "
                          "refresh block by the actual/forecast ratio of "
@@ -978,95 +787,15 @@ def main():
                          "the refit-on-all-data model matches what that prior "
                          "run already produced, instead of drifting from an "
                          "independently-recomputed best_iter.")
-    ap.add_argument("--ad-spend", default=None,
-                    help="Path to a TSV of ad spend rows (ASIN/asin, postal_code, "
-                         "ship_day, ad_spend_yen) — Amplify's real-money feedback "
-                         "loop: ad spend becomes a known covariate the model trains "
-                         "on and conditions the forward forecast on, the same "
-                         "mechanism --future-prices already uses for planned price/ "
-                         "discount (this merges rows for both historical AND forward "
-                         "dates from the same file; historical rows with no match "
-                         "get ad_spend_yen=0). Off by default: there is currently "
-                         "ZERO historical ad-spend data (Amplify is brand new), so "
-                         "the model can train with this but cannot yet learn a real "
-                         "ad-spend effect — whether this feature should be default-on "
-                         "is a dedicated future validation step once real campaign "
-                         "history accumulates, same as --weights/--monotone's history.")
     args = ap.parse_args()
 
-    global USE_WEIGHTS, USE_MONOTONE
-    USE_WEIGHTS = args.weights
-    USE_MONOTONE = args.monotone
-    print(f"[config] sample_weights={USE_WEIGHTS} monotone={USE_MONOTONE} "
-          f"jpholiday={'on' if _HAS_JPHOLIDAY else 'OFF'}")
+    print(f"[config] jpholiday={'on' if _HAS_JPHOLIDAY else 'OFF'}")
 
-    agg = load_and_aggregate(args.input, use_price=not args.no_price)
+    agg = load_and_aggregate(args.input)
     dense = densify(agg)
-
-    # Merge weather (exogenous, known by postal_code x day) if provided.
-    weather_cols = []
-    if args.weather:
-        wx = pd.read_csv(args.weather, sep="\t", dtype={"postal_code": "string"})
-        wx["postal_code"] = wx["postal_code"].str.strip()
-        wx[DATE] = pd.to_datetime(wx["ship_day"]).dt.normalize()
-        wx = wx.sort_values(["postal_code", DATE])
-
-        # Derived temperature signals (functions of known weather only, so they
-        # remain valid "known" covariates during the recursive forecast).
-        if "temp_max" in wx.columns:
-            g = wx.groupby("postal_code", sort=False)["temp_max"]
-            wx["temp_max_roll7"] = g.transform(lambda s: s.rolling(7, min_periods=1).mean())
-            wx["temp_max_lag1"] = g.shift(1)
-            # Sustained heat: 3+ consecutive days at/above 28C.
-            hot = (wx["temp_max"] >= 28).astype("float")
-            hot3 = hot.groupby(wx["postal_code"]).transform(
-                lambda s: s.rolling(3, min_periods=3).sum())
-            wx["heatwave"] = (hot3 >= 3).fillna(False).astype("int8")
-        if {"temp_max", "temp_min"}.issubset(wx.columns):
-            wx["temp_range"] = wx["temp_max"] - wx["temp_min"]
-
-        weather_cols = [c for c in wx.columns if c not in ("postal_code", "ship_day", DATE)]
-        price_cols_saved = dense.attrs.get("price_cols", [])
-        origin_saved = dense.attrs.get("origin", dense[DATE].min())
-        dense = dense.merge(wx[["postal_code", DATE] + weather_cols],
-                            on=["postal_code", DATE], how="left")
-        dense.attrs["price_cols"] = price_cols_saved
-        dense.attrs["origin"] = origin_saved
-        dense.attrs["weather_cols"] = weather_cols
-        miss = 100 * dense[weather_cols[0]].isna().mean()
-        print(f"[weather] merged {len(weather_cols)} signals "
-              f"({weather_cols}); {miss:.1f}% rows missing weather")
-
-    # Merge ad spend (exogenous, known by ASIN x postal_code x day) if
-    # provided — opt-in, reuses the exact same "exogenous calendar merged
-    # onto dense, becomes a real feature via price_cols" mechanism as
-    # weather/price above (feature_columns() just unions price_cols +
-    # weather_cols, so appending here is the only change needed — no new
-    # plumbing in feature_columns() or recursive_forecast()'s calendar
-    # threading). See the --ad-spend argparse help for why this is
-    # deliberately opt-in: there is currently ZERO historical ad-spend data
-    # (Amplify is brand new), so every historical row's left-join miss
-    # fills to 0 below — real, not missing, but with no variation for the
-    # model to learn a genuine ad-spend effect from yet.
-    ad_spend_cal = None
-    if args.ad_spend:
-        ad_spend_cal = load_ad_spend_calendar(args.ad_spend)
-        price_cols_saved = dense.attrs.get("price_cols", [])
-        weather_cols_saved = weather_cols
-        origin_saved = dense.attrs.get("origin", dense[DATE].min())
-        dense = dense.merge(ad_spend_cal, on=KEY + [DATE], how="left")
-        dense["ad_spend_yen"] = dense["ad_spend_yen"].fillna(0.0)
-        dense.attrs["price_cols"] = price_cols_saved + ["ad_spend_yen"]
-        dense.attrs["weather_cols"] = weather_cols_saved
-        dense.attrs["origin"] = origin_saved
-        nonzero = int((dense["ad_spend_yen"] > 0).sum())
-        print(f"[ad-spend] merged ad_spend_yen ({nonzero:,}/{len(dense):,} rows non-zero) "
-              f"from {args.ad_spend}")
 
     feat_df = add_features(dense)
     # Preserve metadata that pandas drops across operations.
-    feat_df.attrs["price_cols"] = dense.attrs.get("price_cols", [])
-    feat_df.attrs["weather_cols"] = weather_cols
     feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
     feats = feature_columns(feat_df)
     print(f"[features] {len(feats)} features: {feats}")
@@ -1078,44 +807,14 @@ def main():
         bt_path = os.path.join(args.outdir, "backtest_2025.tsv")
         best_iter = backtest_period(feat_df, feats, args.train_end, bt_path,
                                     refresh_days=args.refresh_days,
-                                    known_prices=args.known_prices,
                                     calibrate=args.calibrate)
     else:
         best_iter = backtest_trailing(feat_df, feats, args.backtest_days)
 
-    if args.forecast_future or not args.train_end:
-        future_price_cal = None
-        if args.future_prices:
-            future_price_cal = pd.read_csv(args.future_prices, sep="\t",
-                                           dtype={"asin": "string", "postal_code": "string",
-                                                  "ASIN": "string"})
-            future_price_cal.columns = [c.strip() for c in future_price_cal.columns]
-            if "asin" in future_price_cal.columns and "ASIN" not in future_price_cal.columns:
-                future_price_cal = future_price_cal.rename(columns={"asin": "ASIN"})
-            future_price_cal[DATE] = pd.to_datetime(future_price_cal[DATE], errors="coerce").dt.normalize()
-            for c in KEY:
-                future_price_cal[c] = future_price_cal[c].astype("string").str.strip()
-            for c in ("avg_our_price", "avg_discount_amt"):
-                if c in future_price_cal.columns:
-                    future_price_cal[c] = pd.to_numeric(future_price_cal[c], errors="coerce")
-            future_price_cal = future_price_cal.dropna(subset=[DATE] + KEY, how="any")
-            print(f"[future-prices] loaded {len(future_price_cal):,} planned price/discount rows "
-                  f"from {args.future_prices}")
-
-        # Same calendar already parsed above for the historical merge — reused
-        # here (not reparsed) as the forward-looking half of the ad-spend
-        # feedback loop, via the SAME price_calendar mechanism --future-prices
-        # uses (recursive_forecast() only cares that the column is in
-        # exog_cols, confirmed covariate-agnostic — never price-specific).
-        if ad_spend_cal is not None:
-            if future_price_cal is None:
-                future_price_cal = ad_spend_cal
-            else:
-                future_price_cal = future_price_cal.merge(ad_spend_cal, on=KEY + [DATE], how="outer")
-
+    if not args.train_end:
         out_path = os.path.join(args.outdir, "forecast_output.tsv")
         forecast_future(feat_df, feats, args.horizon, best_iter, out_path,
-                        price_calendar=future_price_cal, explain=args.explain,
+                        explain=args.explain,
                         calibrate=args.calibrate)
 
 
