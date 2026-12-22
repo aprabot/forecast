@@ -57,15 +57,20 @@ Rejected features stay in `forecast.py` as flags that are off by default.
 Put `with_price.tsv`, `receipts.tsv` and `inventory.tsv` in `data/client/`
 (columns: [docs/DEPLOY_AWS_LAMBDA.md](docs/DEPLOY_AWS_LAMBDA.md#input-files)).
 
-```powershell
+Works the same on Windows, macOS and Linux:
+
+```bash
 uv sync
-.venv\Scripts\python.exe -m unittest test_forecast_holidays test_deploy
+uv run python -m unittest test_forecast_holidays test_deploy
 
 # Both forecasts, joined into the website files (forecast_runs/website/<date>/)
-.venv\Scripts\python.exe combine_forecast.py --as-of 2026-11-26
+uv run python combine_forecast.py --as-of 2026-11-26
+
+# Forecast one model (client or demand)
+uv run python baseline.py forecast --pipeline client --as-of 2026-11-26
 
 # Backtest one model
-.venv\Scripts\python.exe baseline.py backtest --pipeline client --train-end 2026-08-25
+uv run python baseline.py backtest --pipeline client --train-end 2026-08-25
 ```
 
 ## Files
