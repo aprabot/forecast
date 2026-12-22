@@ -21,3 +21,6 @@ data/external/geonames_in/
 reports/
 research_notes/
 build_inventory_opening.py
+
+# Personal IDE run configurations (commands are in the README)
+.idea/runConfigurations/
