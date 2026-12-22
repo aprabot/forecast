@@ -229,12 +229,28 @@ def _build_holiday_features(
     return pd.concat([out, feat], axis=1)
 
 
+def _group_roll(values: pd.Series, gid: np.ndarray, shift: int, window: int,
+                how: str, min_periods: int = 1) -> pd.Series:
+    """Per-series values.shift(shift).rolling(window).<how>(), vectorised.
+
+    Equivalent to groupby(KEY).transform(lambda v: v.shift(s).rolling(w).how())
+    but uses pandas' cythonised groupby-shift / groupby-rolling instead of a
+    Python call per series (~50x faster on ~19k series; this runs once per
+    forecast day inside the recursive roller)."""
+    shifted = values.groupby(gid, sort=False).shift(shift)
+    rolled = getattr(shifted.groupby(gid, sort=False)
+                     .rolling(window, min_periods=min_periods), how)()
+    return rolled.reset_index(level=0, drop=True).sort_index()
+
+
 def add_features(dense: pd.DataFrame, holiday_calendar: pd.DataFrame) -> pd.DataFrame:
     # Fixed trend origin so features computed on a small recursive buffer
     # match those computed on the full training frame.
     origin = dense.attrs.get("origin", dense[DATE].min())
     df = dense.sort_values(KEY + [DATE]).reset_index(drop=True)
     grp = df.groupby(KEY, sort=False)[TARGET]
+    gid = df.groupby(KEY, sort=False).ngroup().to_numpy()
+    y = df[TARGET]
 
     # Lag features (short-horizon autocorrelation + weekly cycle).
     for lag in LAGS:
@@ -244,19 +260,19 @@ def add_features(dense: pd.DataFrame, holiday_calendar: pd.DataFrame) -> pd.Data
     for lag in YEAR_LAGS:
         df[f"lag_{lag}"] = grp.shift(lag)
     # Same-week-last-year level: mean of the 7 days ending ~1 year ago.
-    df["ly_week_mean"] = grp.shift(365).rolling(7, min_periods=1).mean().reset_index(drop=True)
+    df["ly_week_mean"] = _group_roll(y, gid, 365, 7, "mean")
 
     # Rolling stats computed on lagged values (shift(1) avoids leakage).
     for w in ROLL_WINDOWS:
-        shifted = grp.shift(1)
-        df[f"roll_mean_{w}"] = shifted.rolling(w, min_periods=1).mean().reset_index(drop=True)
-        df[f"roll_std_{w}"] = shifted.rolling(w, min_periods=1).std().reset_index(drop=True)
-        df[f"roll_max_{w}"] = shifted.rolling(w, min_periods=1).max().reset_index(drop=True)
+        df[f"roll_mean_{w}"] = _group_roll(y, gid, 1, w, "mean")
+        df[f"roll_std_{w}"] = _group_roll(y, gid, 1, w, "std")
+        df[f"roll_max_{w}"] = _group_roll(y, gid, 1, w, "max")
         # Demand frequency: share of active days in the window (intermittency).
-        df[f"active_rate_{w}"] = (shifted > 0).rolling(w, min_periods=1).mean().reset_index(drop=True)
+        active = y.gt(0).astype("float64").where(y.notna())
+        df[f"active_rate_{w}"] = _group_roll(active, gid, 1, w, "mean")
 
     # YoY growth ratio: trailing-28d level now vs ~1 year ago (carries trend).
-    ly_level = grp.shift(365).rolling(28, min_periods=7).mean().reset_index(drop=True)
+    ly_level = _group_roll(y, gid, 365, 28, "mean", min_periods=7)
     df["yoy_ratio"] = (df["roll_mean_28"] + 1.0) / (ly_level + 1.0)
 
     # Calendar / seasonality features
