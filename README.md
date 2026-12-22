@@ -25,6 +25,8 @@ uv run python -m unittest
 
 ## Data rules
 
+- Input: one TSV row per shipment with `ship_day` (YYYY-MM-DD), `SKU` (or `asin`), `postal_code`
+  and `shipped_units`. To forecast per SKU x site, put the site code in `postal_code`.
 - Put client input files in `data/client/` and write results to `forecast_runs/`.
 - Holidays come from `data/external/holiday.tsv` (`ship_day`, `holiday_name`, `holiday_type`).
   Add the next year's holidays before forecasting into that year.
