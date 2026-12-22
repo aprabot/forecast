@@ -724,24 +724,6 @@ def add_features(
     return df
 
 
-def asof_inventory_end(dense: pd.DataFrame, cutoff) -> pd.Series:
-    """End-of-day stock per series without using any data after `cutoff` for rows up to it.
-
-    Same method as inventory.tsv (count back from one known stock level, adding back units
-    sold, ignoring inbound), but starting from the stock the records show at the cutoff
-    (received - shipped, floored at 0) instead of the 26 Nov 2026 snapshot. Rows after the
-    cutoff hold received - shipped up to that day; a forecast block only reads the value
-    of the day before it starts. Needs rec_cum / ship_cum (--receipts-feat).
-    """
-    cutoff = pd.Timestamp(cutoff).normalize()
-    on_hand = (dense["rec_cum"] - dense["ship_cum"]).clip(lower=0)
-    keys = [dense[c].astype("string") for c in KEY]
-    at = dense[DATE] == cutoff
-    stock_at = on_hand.where(at).groupby(keys).transform("max").fillna(0.0)
-    shipped_at = dense["ship_cum"].where(at).groupby(keys).transform("max").fillna(0.0)
-    back = stock_at + shipped_at - dense["ship_cum"]
-    return back.where(dense[DATE] <= cutoff, on_hand)
-
 
 def predict_units(model, frame: pd.DataFrame, feats, best_iter) -> np.ndarray:
     """Model prediction converted to units (undoes --normalize-target)."""
@@ -1678,8 +1660,8 @@ def main():
     ap.add_argument("--weather", default=None, nargs="+",
                     help="Path(s) to weather-like TSVs keyed by (postal_code, ship_day), joined "
                          "together (e.g. weather + AQI from fetch_aqi_india.py). Columns: temp_*, precip_mm, "
-                         "is_hot, is_cold) to add as exogenous signals. See fetch_weather.py "
-                         "(Japan) and fetch_weather_india.py (India).")
+                         "is_hot, is_cold) to add as exogenous signals. See "
+                         "fetch_weather_india.py.")
     ap.add_argument("--objective", default="tweedie", choices=["tweedie", "poisson"],
                     help="LightGBM loss (default tweedie, power 1.2; poisson = tweedie power 1.0)")
     ap.add_argument("--hot-temp", type=float, default=28.0,
@@ -1747,20 +1729,18 @@ def main():
     ap.add_argument("--lag-prices", action="store_true",
                     help="Price/discount features from the last sale price known at the end of "
                          "the previous day; forecast days keep the last price before the origin")
-    ap.add_argument("--inventory", choices=["snapshot", "asof", "sales", "flow", "forward"],
+    ap.add_argument("--inventory", choices=["snapshot", "flow", "forward"],
                     default=None,
-                    help="Add start-of-day stock (inventory_units) as a feature (asof "
-                         "needs --receipts-feat). snapshot: --inventory-file as is (LEAKS THE TARGET in "
-                         "a backtest: it is counted back from 26 Nov 2026 by adding later "
-                         "sales); asof: same method counted back from the stock at the cutoff; "
-                         "sales: inventory_units column of a sales file (--inventory-file "
-                         "with_price.tsv), carried forward between sale days (same leak); "
+                    help="Add start-of-day stock (inventory_units) as a feature (flow and "
+                         "forward need --receipts-feat). snapshot: inventory_end of --inventory-file "
+                         "as is (LEAKS THE TARGET in a backtest: it is counted back from the 26 Nov "
+                         "2026 count with later deliveries and sales); "
                          "flow: inventory_end_raw of --inventory-file (counted back from 26 Nov "
                          "with deliveries and sales, so it still knows later ones), plus stock "
                          "cover / stockout / restock features; forward: same features from "
                          "received - shipped to date (no leak)")
     ap.add_argument("--inventory-file", default="data/client/inventory.tsv",
-                    help="date, site_code, SKU, inventory_end (used by --inventory snapshot)")
+                    help="inventory.tsv: date, site_code, SKU, inventory_end(_raw) (--inventory snapshot / flow)")
     ap.add_argument("--stock-proxy-actual", action="store_true",
                     help="DIAGNOSTIC, LEAKS THE TARGET: build stock_proxy in the test period "
                          "from actual shipments instead of the model's own forecasts")
@@ -2008,36 +1988,15 @@ def main():
     if args.inventory:
         if KEY != ["ASIN", "postal_code"]:
             raise SystemExit("--inventory needs --grain sku-zip with postal_code = site code")
-        if args.inventory in ("asof", "flow", "forward") and not USE_REC:
+        if args.inventory in ("flow", "forward") and not USE_REC:
             raise SystemExit(f"--inventory {args.inventory} needs --receipts-feat")
         INV_FLOW = args.inventory in ("flow", "forward")
         USE_INV = True
         saved = dict(dense.attrs)
         for c in KEY:
             dense[c] = dense[c].astype("string")
-        if args.inventory == "asof":
-            cutoff = args.train_end or dense[DATE].max()
-            dense["inv_end"] = asof_inventory_end(dense, cutoff)
-        elif args.inventory == "forward":
+        if args.inventory == "forward":
             dense["inv_end"] = dense["rec_cum"] - dense["ship_cum"]
-        elif args.inventory == "sales":
-            # The column exists only on sale rows: stock left after a sale day is carried
-            # forward to the next one. Empty until the series' first sale.
-            iv = pd.read_csv(args.inventory_file, sep="\t",
-                             dtype={"SKU": "string", "Site_Code": "string"},
-                             usecols=["ship_day", "Site_Code", "SKU", "inventory_units"])
-            iv = pd.DataFrame({"ASIN": iv["SKU"].str.strip(),
-                               "postal_code": iv["Site_Code"].str.strip(),
-                               DATE: pd.to_datetime(iv["ship_day"]),
-                               "_start": iv["inventory_units"].astype(float)})
-            per_day = iv.groupby(KEY + [DATE])["_start"]
-            if per_day.nunique().max() > 1:
-                raise ValueError("inventory_units differs within one SKU x site x day")
-            dense = dense.merge(per_day.first().reset_index(), on=KEY + [DATE], how="left",
-                                validate="one_to_one").sort_values(KEY + [DATE])
-            dense["inv_end"] = ((dense["_start"] - dense[TARGET]).clip(lower=0)
-                                .groupby([dense[c] for c in KEY]).ffill())
-            dense = dense.drop(columns="_start").reset_index(drop=True)
         else:
             end_col = "inventory_end_raw" if INV_FLOW else "inventory_end"
             iv = pd.read_csv(args.inventory_file, sep="\t",
@@ -2058,7 +2017,7 @@ def main():
         print(f"[inventory] mode {args.inventory}: {dense['inv_end'].isna().mean():.1%} rows "
               f"without a value"
               + (" | WARNING: counted back from the 26 Nov 2026 snapshot, so it contains "
-                 "test-period sales" if args.inventory not in ("asof", "forward") and args.train_end else ""))
+                 "test-period sales" if args.inventory != "forward" and args.train_end else ""))
 
     global USE_CLUSTERS
     if args.clusters:

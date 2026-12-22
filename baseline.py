@@ -143,12 +143,10 @@ def main():
     ap.add_argument("--lag-prices", action="store_true",
                     help="Experiment: replace the pipeline's price setting with lagged prices "
                          "(last sale price known the day before). Give an --outdir")
-    ap.add_argument("--inventory", choices=["snapshot", "asof", "sales", "flow", "forward"],
+    ap.add_argument("--inventory", choices=["snapshot", "flow", "forward"],
                     default=None,
                     help="Experiment: add start-of-day stock (inventory_units) as a feature. "
-                         "snapshot: inventory.tsv as is (leaks test sales in a backtest); asof: "
-                         "counted back from the stock at the cutoff (no leak); sales: the "
-                         "inventory_units column of --sales (same leak); flow: inventory.tsv "
+                         "snapshot: inventory.tsv as is (leaks test sales in a backtest); flow: inventory.tsv "
                          "with deliveries, plus stock features (still leaks); forward: same "
                          "features from received - shipped to date (no leak). Give an --outdir")
     ap.add_argument("--train-min-stock", type=float, default=None,
@@ -168,9 +166,8 @@ def main():
               + (["--lag-prices"] if args.lag_prices else pipe["args"])
               + (["--receipts-feat", args.receipts_file, "--receipts-mode", receipts]
                  if receipts != "none" else [])
-              + (["--inventory", args.inventory, "--inventory-file",
-                  args.sales if args.inventory == "sales" else
-                  args.inventory_file] if args.inventory else [])
+              + (["--inventory", args.inventory, "--inventory-file", args.inventory_file]
+                 if args.inventory else [])
               + (["--train-min-stock", str(min_stock), "--train-stock-file", args.inventory_file]
                  if min_stock is not None else [])
               + args.extra.split())
