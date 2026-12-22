@@ -40,6 +40,8 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 import lightgbm as lgb
 
+from mem_utils import reduce_mem_usage
+
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
@@ -52,6 +54,35 @@ PRODUCT_ID_OUTPUT_NAME = "ASIN"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Set by --train-min-stock: SKU x site x day rows left out of training (stockout days).
 STOCKOUT_IDX: pd.MultiIndex | None = None
+FEATURE_CACHE_DIR = os.path.join(HERE, "forecast_runs", "feature_cache")
+# Arguments that only affect what is done with the features, not the features themselves.
+_CACHE_IGNORE_ARGS = {"outdir", "backtest_out", "refresh_days", "best_iter", "explain",
+                      "no_feature_cache", "feature_cache_dir",
+                      "train_min_stock", "train_stock_file"}
+
+
+def feature_cache_path(args) -> str:
+    """Cache file for the feature frame, keyed on everything that can change it.
+
+    The key covers every other CLI argument, the size and mtime of every input file an
+    argument points to, and the source of forecast.py and mem_utils.py. Changing the data,
+    a flag or the feature code therefore builds a new cache entry automatically.
+    """
+    import hashlib
+    h = hashlib.sha256()
+    for name in sorted(vars(args)):
+        if name in _CACHE_IGNORE_ARGS:
+            continue
+        value = getattr(args, name)
+        h.update(f"{name}={value!r};".encode())
+        for v in (value if isinstance(value, (list, tuple)) else [value]):
+            if isinstance(v, str) and os.path.isfile(v):
+                st = os.stat(v)
+                h.update(f"{os.path.abspath(v)}:{st.st_size}:{st.st_mtime_ns};".encode())
+    for src in ("forecast.py", "mem_utils.py"):
+        with open(os.path.join(HERE, src), "rb") as fh:
+            h.update(fh.read())
+    return os.path.join(args.feature_cache_dir, f"features_{h.hexdigest()[:16]}.pkl")
 
 
 def display_column_name(column: str) -> str:
@@ -1000,6 +1031,12 @@ def main():
                     help="Forecast horizon in days")
     ap.add_argument("--backtest-days", type=int, default=DEFAULT_BACKTEST_DAYS,
                     help="Holdout window length for backtest")
+    ap.add_argument("--no-reduce-mem", action="store_true",
+                    help="Keep float64/int64 feature columns (skip reduce_mem_usage downcasting)")
+    ap.add_argument("--feature-cache-dir", default=FEATURE_CACHE_DIR,
+                    help="Where the built (and downcast) feature frame is saved and reused")
+    ap.add_argument("--no-feature-cache", action="store_true",
+                    help="Always rebuild features; do not read or write the feature cache")
     ap.add_argument("--train-min-stock", type=float, default=None,
                     help="Leave SKU x site x days with available stock (inventory_start + inbound) "
                          "below this out of TRAINING (e.g. 1). Features and scoring use every day.")
@@ -1119,9 +1156,23 @@ def main():
     global STOCKOUT_IDX
     if args.train_min_stock is not None:
         STOCKOUT_IDX = load_stockout_index(args.train_stock_file, args.train_min_stock)
-    feat_df = add_features(dense, holiday_calendar=holiday_calendar)
-    # Preserve metadata that pandas drops across operations.
-    feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
+    cache_path = None if args.no_feature_cache else feature_cache_path(args)
+    if cache_path and os.path.exists(cache_path):
+        feat_df = pd.read_pickle(cache_path)
+        print(f"[cache] loaded features from {cache_path} ({len(feat_df):,} rows)")
+    else:
+        feat_df = add_features(dense, holiday_calendar=holiday_calendar)
+        # Preserve metadata that pandas drops across operations.
+        feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
+        if not args.no_reduce_mem:
+            # Columns the recursive forecast writes back into stay float64 (exact feedback).
+            feat_df = reduce_mem_usage(feat_df, exclude=[TARGET, "ship_cum"])
+        if cache_path:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            tmp = cache_path + ".tmp"
+            feat_df.to_pickle(tmp)
+            os.replace(tmp, cache_path)
+            print(f"[cache] saved features to {cache_path}")
     feats = feature_columns(feat_df)
     print(f"[features] {len(feats)} features: "
           f"{[display_column_name(feature) for feature in feats]}")
