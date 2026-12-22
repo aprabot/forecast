@@ -1,7 +1,17 @@
 .venv/
 __pycache__/
 *.pyc
+*.egg-info/
 .DS_Store
 
 # IDE settings are personal
 .idea/
+
+# Client data and everything derived from it: never commit (the repo is public)
+data/client/
+forecast_runs/
+outputs/
+/backtest_*.tsv
+/backtest_*.meta.json
+/forecast_output.tsv
+/forecast_explain.json
