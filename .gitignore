@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# IDE settings are personal
+.idea/
