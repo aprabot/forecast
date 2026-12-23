@@ -20,4 +20,5 @@ and Linux.
 ## Data rules
 
 - Put client input files in `data/client/` and write results to `forecast_runs/`.
-- Always pass `--no-price`: prices exist only on days with a sale, so they leak the answer.
+- Price columns in the input are ignored: prices exist only on days with a sale, so they leak
+  the answer.
