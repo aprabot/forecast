@@ -8,7 +8,7 @@ Pipeline
 1. Load shipment-level data and aggregate to SKU x postal_code x ship_day.
 2. Densify every series onto the full daily calendar from the first data day
    (zero-fill no-ship days) so lag/rolling features represent daily history.
-3. Engineer lag, rolling-window, calendar and holiday features.
+3. Engineer lag, rolling-window, calendar, holiday and delivery features.
 4. Train a single GLOBAL LightGBM regressor across all series.
 5. Backtest with a time-based holdout and compare against
    Seasonal-Naive (lag-7) and Croston/TSB baselines.
@@ -75,6 +75,17 @@ HOLIDAY_COLS = ["is_holiday", "is_holiday_eve", "is_holiday_next",
 # model's feature set (and its results) stay unchanged.
 SEASON_COLS = ["is_golden_week", "is_obon", "is_year_end_new_year"]
 MIN_ROUNDS = 0         # --min-rounds: retrain with at least this many rounds
+
+# Per-series receipt / stock features (opt-in: --receipts-feat receipts.tsv, with the
+# site code in postal_code). Raw columns: rec (units received that day),
+# rec_cum (cumulative received), ship_cum (cumulative shipped). ship_cum is rebuilt
+# from the model's own predictions during a forecast block. REC_MODE "known" feeds
+# test-period receipts as a known calendar (needs planned inbound / POs in
+# production); "past" assumes no receipts after the origin.
+REC_RAW = ["rec", "rec_cum"]
+REC_FEATS = ["rec_today", "rec_7", "rec_28", "rec_cum", "days_since_rec", "stock_proxy"]
+USE_REC = False
+REC_MODE = "known"
 
 
 # --------------------------------------------------------------------------- #
@@ -299,6 +310,17 @@ def add_features(dense: pd.DataFrame, holiday_calendar: pd.DataFrame) -> pd.Data
 
     # Demand burstiness: recent 7-day peak relative to the 28-day level.
     df["burstiness"] = (df["roll_max_7"] + 1.0) / (df["roll_mean_28"] + 1.0)
+    if USE_REC:
+        rec = df["rec"].fillna(0.0)
+        df["rec_today"] = rec
+        df["rec_7"] = _group_roll(rec, gid, 0, 7, "sum", min_periods=1)
+        df["rec_28"] = _group_roll(rec, gid, 0, 28, "sum", min_periods=1)
+        # Days since the last receipt, capped at 60 (the recursive buffer is ~61 days).
+        last = df[DATE].where(rec > 0).groupby(gid).ffill()
+        df["days_since_rec"] = (df[DATE] - last).dt.days.clip(upper=60).fillna(60)
+        # Stock proxy: cumulative received - cumulative shipped, end of previous day.
+        net = df["rec_cum"] - df["ship_cum"]
+        df["stock_proxy"] = net.groupby(gid).shift(1)
 
     # Categorical keys for the global model.
     df["ASIN"] = df["ASIN"].astype("category")
@@ -322,6 +344,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
         + SEASON_COLS
         + ["burstiness"]
         + ["ASIN", "postal_code"]
+        + (REC_FEATS if USE_REC else [])
     )
 
 
@@ -465,7 +488,8 @@ MONTHLY_BIAS_CURVE = [1.239, 1.306, 1.316, 1.346, 1.479,
 
 
 def recursive_forecast(model, dense_history, feats, start_day, end_day,
-                       best_iter, explain=False, calibrate_factor=1.0,
+                       best_iter, known_calendar=None,
+                       explain=False, calibrate_factor=1.0,
                        holiday_calendar=None):
     """Roll the model forward day-by-day from start_day..end_day inclusive.
 
@@ -474,6 +498,9 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
     future actuals are used). Only a trailing BUFFER_DAYS window is retained
     per step for speed, which is sufficient because every feature depends on
     at most ~max(LAGS)+max(ROLL_WINDOWS) prior days.
+
+    known_calendar: deliveries (rec, rec_cum) per KEY x day. Without it, forecast
+    days get no deliveries and the cumulative total received stays unchanged.
 
     calibrate_factor: a multiplicative bias correction applied ONLY to the
     returned/reported forecast_units — never to what's written back into
@@ -523,12 +550,27 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
     ...]}}. `units` is that row's own predicted volume (see note above on
     why it's needed to aggregate pct_effect across postal codes correctly).
     """
+    exog_cols = REC_RAW if USE_REC else []
     origin = dense_history.attrs.get("origin", dense_history[DATE].min())
     keys = dense_history[KEY].drop_duplicates().reset_index(drop=True)
     explain_out = {} if explain else None
 
     # Seed the working buffer with the tail of real history before start_day.
     buf = dense_history[dense_history[DATE] >= start_day - pd.Timedelta(days=BUFFER_DAYS)].copy()
+
+    # Fallback for future rows: last-known value per series (carry forward), no deliveries.
+    future_values = {}
+    if exog_cols:
+        future_values = (dense_history.sort_values(DATE).groupby(KEY)[exog_cols]
+                         .last().to_dict("index"))
+        for values in future_values.values():
+            values["rec"] = 0.0     # no deliveries unless the calendar says so
+    # Known delivery calendar by day: {Timestamp -> DataFrame[KEY + cal_cols]}.
+    known_by_day, cal_cols = {}, []
+    if exog_cols and known_calendar is not None:
+        cal_cols = [c for c in exog_cols if c in known_calendar.columns]
+        known_by_day = {ts: sub[KEY + cal_cols]
+                        for ts, sub in known_calendar.groupby(DATE)}
 
     # calibrate_factor may be a flat float or a per-horizon-day sequence
     # (see docstring) — normalize lookup into one closure either way.
@@ -545,6 +587,20 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
         block = keys.copy()
         block[DATE] = day
         block[TARGET] = np.nan
+        if exog_cols:
+            # Start from last-known value (carry-forward fallback).
+            for c in exog_cols:
+                block[c] = [future_values.get(k, {}).get(c, np.nan)
+                            for k in zip(block["ASIN"], block["postal_code"])]
+            # Override with the day's known values where available.
+            pday = known_by_day.get(day)
+            if pday is not None:
+                block = block.merge(pday, on=KEY, how="left", suffixes=("", "_plan"))
+                for c in cal_cols:
+                    pc = f"{c}_plan"
+                    if pc in block.columns:
+                        block[c] = block[pc].combine_first(block[c])
+                        block = block.drop(columns=[pc])
         buf = pd.concat([buf, block], ignore_index=True)
         buf.attrs["origin"] = origin
 
@@ -597,6 +653,14 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
         # comment above pred's computation for why this must not be the
         # calibrated value.
         buf.loc[buf[DATE] == day, TARGET] = pred
+        if USE_REC:
+            # Cumulative shipped = yesterday's + today's predicted units.
+            prev = buf.loc[buf[DATE] == day - pd.Timedelta(days=1), KEY + ["ship_cum"]]
+            today = buf.loc[buf[DATE] == day, KEY].merge(prev, on=KEY, how="left")
+            today = today.merge(fe.loc[mask, KEY].assign(p=pred).astype({c: "string" for c in KEY}),
+                                on=KEY, how="left")
+            buf.loc[buf[DATE] == day, "ship_cum"] = (today["ship_cum"].fillna(0.0)
+                                                    + today["p"].fillna(0.0)).to_numpy()
         out = fe.loc[mask, KEY + [DATE]].copy()
         out["forecast_units"] = reported_pred
         out_rows.append(out)
@@ -653,10 +717,17 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0,
 
     base_attrs = {"origin": df.attrs.get("origin", df[DATE].min())}
 
+    # --receipts-mode known: test-period deliveries are a known calendar (planned POs).
+    cal_cols = REC_RAW if USE_REC and REC_MODE == "known" else []
+    known_cal = test[KEY + [DATE] + cal_cols].copy() if cal_cols else None
+    if cal_cols:
+        print(f"[backtest] known delivery calendar: {cal_cols}")
+
     if not refresh_days:
         hist = df[df[DATE] <= train_end].copy()
         hist.attrs.update(base_attrs)
         fc, _ = recursive_forecast(model, hist, feats, test_start, test_end, best_iter,
+                                   known_calendar=known_cal,
                                    holiday_calendar=holiday_calendar)
     else:
         # Walk origins through the test window, re-seeding lags with actuals.
@@ -668,7 +739,8 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0,
             seed = df[df[DATE] < origin].copy()      # ACTUALS up to this origin
             seed.attrs.update(base_attrs)
             bf, _ = recursive_forecast(model, seed, feats, origin, block_end,
-                                       best_iter, holiday_calendar=holiday_calendar)
+                                       best_iter, known_calendar=known_cal,
+                                       holiday_calendar=holiday_calendar)
             raw_sum = float(bf["forecast_units"].sum())
             # Rolling calibration: scale by the bias seen on already-realized
             # blocks only (leakage-free — uses past actuals, like real ops).
@@ -793,9 +865,33 @@ def backtest_trailing(df, feats, backtest_days):
 # --------------------------------------------------------------------------- #
 # 6. Recursive forward forecast (future, beyond all data)
 # --------------------------------------------------------------------------- #
+def planned_receipts_calendar(receipts: pd.DataFrame, dense: pd.DataFrame,
+                              horizon: int) -> pd.DataFrame | None:
+    """Deliveries dated after the last history day, as a KEY x day calendar for the forecast.
+
+    One row per series and horizon day, with that day's units (rec) and the running total
+    received so far (rec_cum). None when nothing is planned for a known series; deliveries
+    of SKU x site pairs that have never sold are ignored, as those pairs get no forecast.
+    """
+    last_day = dense[DATE].max()
+    days = pd.date_range(last_day + pd.Timedelta(days=1), periods=horizon)
+    base = dense.loc[dense[DATE] == last_day, KEY + ["rec_cum"]].astype({c: "string" for c in KEY})
+    plan = receipts[receipts[DATE].isin(days)].astype({c: "string" for c in KEY})
+    plan = plan.merge(base[KEY], on=KEY)
+    if plan.empty:
+        return None
+    cal = (base.rename(columns={"rec_cum": "_received"})
+           .merge(pd.DataFrame({DATE: days}), how="cross")
+           .merge(plan[KEY + [DATE, "rec"]], on=KEY + [DATE], how="left")
+           .sort_values(KEY + [DATE]))
+    cal["rec"] = cal["rec"].fillna(0.0)
+    cal["rec_cum"] = cal["_received"] + cal.groupby(KEY)["rec"].cumsum()
+    return cal[KEY + [DATE] + REC_RAW].reset_index(drop=True)
+
+
 def forecast_future(df, feats, horizon, best_iter, out_path,
                     explain=False, explain_path=None, calibrate=False,
-                    holiday_calendar=None):
+                    holiday_calendar=None, receipts_calendar=None):
     """Refit on all history, then roll forward `horizon` days recursively.
 
     explain (optional): also compute and write real per-feature contribution
@@ -807,6 +903,8 @@ def forecast_future(df, feats, horizon, best_iter, out_path,
     calibrate (optional): apply MONTHLY_BIAS_CURVE (see its own module-level
     comment for what it corrects and how it was measured) to every day of
     this call's recursive walk, indexed by month-of-horizon.
+
+    receipts_calendar (optional): planned deliveries from planned_receipts_calendar().
     """
     train_full = df.dropna(subset=[f"lag_{max(LAGS)}"])
     model = train_lgb(train_full, feats, valid_df=None,
@@ -826,7 +924,7 @@ def forecast_future(df, feats, horizon, best_iter, out_path,
     fc, explain_data = recursive_forecast(model, df, feats,
                             last_day + pd.Timedelta(days=1),
                             last_day + pd.Timedelta(days=horizon), best_iter,
-                            explain=explain,
+                            known_calendar=receipts_calendar, explain=explain,
                             calibrate_factor=calibrate_factor,
                             holiday_calendar=holiday_calendar)
     fc = fc.sort_values(KEY + [DATE])
@@ -905,6 +1003,13 @@ def main():
                          "the refit-on-all-data model matches what that prior "
                          "run already produced, instead of drifting from an "
                          "independently-recomputed best_iter.")
+    ap.add_argument("--receipts-feat", default=None,
+                    help="receipts.tsv (receipt_date, site_code, SKU, units_received): add "
+                         "per-series receipt and stock-proxy features. Needs the site code "
+                         "in the postal_code column (one series per SKU x site)")
+    ap.add_argument("--receipts-mode", choices=["known", "past"], default="known",
+                    help="known: test-period receipts are a known calendar (planned "
+                         "inbound); past: no receipts assumed after each origin")
     ap.add_argument("--min-rounds", type=int, default=0,
                     help="If early stopping keeps fewer boosting rounds, retrain with this many")
     args = ap.parse_args()
@@ -936,6 +1041,41 @@ def main():
               f"excluded {before - len(agg):,} out-of-range rows")
     dense = densify(agg, end_date=as_of)
 
+    global USE_REC, REC_MODE
+    planned_receipts = None
+    if args.receipts_feat:
+        USE_REC, REC_MODE = True, args.receipts_mode
+        rc = pd.read_csv(args.receipts_feat, sep="\t", dtype=str)
+        rc = pd.DataFrame({"ASIN": rc["SKU"].str.strip(), "postal_code": rc["site_code"].str.strip(),
+                           DATE: pd.to_datetime(rc["receipt_date"]),
+                           "rec": pd.to_numeric(rc["units_received"], errors="coerce")})
+        rc = rc.groupby(["ASIN", "postal_code", DATE], as_index=False)["rec"].sum()
+        saved = dict(dense.attrs)
+        for c in KEY:
+            dense[c] = dense[c].astype("string")
+        dense = dense.merge(rc, on=["ASIN", "postal_code", DATE], how="left")
+        dense["rec"] = dense["rec"].fillna(0.0)
+        dense = dense.sort_values(KEY + [DATE]).reset_index(drop=True)
+        # Receipts before a series' first day count toward its cumulative total.
+        first = dense.groupby(KEY)[DATE].min().rename("first").reset_index()
+        pre = rc.merge(first, on=KEY)
+        pre = (pre[pre[DATE] < pre["first"]].groupby(KEY)["rec"].sum()
+               .rename("pre").reset_index())
+        dense = dense.merge(pre, on=KEY, how="left")
+        keys = [dense[c] for c in KEY]
+        dense["rec_cum"] = dense["rec"].groupby(keys, sort=False).cumsum() + dense["pre"].fillna(0.0)
+        dense["ship_cum"] = dense[TARGET].fillna(0.0).groupby(keys, sort=False).cumsum()
+        dense = dense.drop(columns=["pre"])
+        dense.attrs.update(saved)
+        print(f"[receipts] {rc['rec'].sum():,.0f} units received; "
+              f"{(dense['rec'] > 0).sum():,} series-days with receipts (mode: {REC_MODE})")
+        if REC_MODE == "known" and not args.train_end:
+            planned_receipts = planned_receipts_calendar(rc, dense, args.horizon)
+            units = 0 if planned_receipts is None else planned_receipts["rec"].sum()
+            print(f"[receipts] {units:,.0f} units planned in the {args.horizon}-day horizon"
+                  + ("" if units else " - WARNING: no planned deliveries, so the forecast "
+                                      "assumes none arrive"))
+
     feat_df = add_features(dense, holiday_calendar=holiday_calendar)
     # Preserve metadata that pandas drops across operations.
     feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
@@ -960,7 +1100,8 @@ def main():
         forecast_future(feat_df, feats, args.horizon, best_iter, out_path,
                         explain=args.explain,
                         calibrate=args.calibrate,
-                        holiday_calendar=holiday_calendar)
+                        holiday_calendar=holiday_calendar,
+                        receipts_calendar=planned_receipts)
 
 
 if __name__ == "__main__":
