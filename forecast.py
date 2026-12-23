@@ -410,6 +410,29 @@ def train_lgb(train_df, feats, valid_df=None, num_boost_round=1500):
     return model
 
 
+def print_model_weights(model, feats: list[str], out_path: str | None = None) -> pd.DataFrame:
+    """Print and optionally save LightGBM feature importances (gain & split)."""
+    gain = model.feature_importance(importance_type="gain")
+    split = model.feature_importance(importance_type="split")
+    total_gain = float(gain.sum()) or 1.0
+    total_split = float(split.sum()) or 1.0
+    wdf = pd.DataFrame({
+        "feature": [display_column_name(feature) for feature in feats],
+        "gain": gain,
+        "gain_pct": 100.0 * gain / total_gain,
+        "split": split,
+        "split_pct": 100.0 * split / total_split,
+    }).sort_values("gain", ascending=False).reset_index(drop=True)
+    print("\n========== MODEL WEIGHTS (LightGBM Feature Importance) ==========")
+    print(f"{'feature':<24}{'gain_pct':>10}{'split':>10}{'split_pct':>11}")
+    for _, row in wdf.head(20).iterrows():
+        print(f"{row['feature']:<24}{row['gain_pct']:>9.2f}%{int(row['split']):>10d}{row['split_pct']:>10.2f}%")
+    if out_path:
+        wdf.to_csv(out_path, sep="\t", index=False)
+        print(f"[weights] wrote {len(wdf)} feature weights -> {out_path}")
+    return wdf
+
+
 BUFFER_DAYS = max(LAGS + YEAR_LAGS) + max(ROLL_WINDOWS) + 5  # history for features
 
 # forecast_future()'s calibration curve: a real, uninterrupted 365-day
@@ -737,6 +760,7 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0,
     with open(meta_path, "w") as fh:
         json.dump(meta, fh, indent=2)
     print(f"[backtest] wrote run metadata -> {meta_path}")
+    print_model_weights(model, feats, os.path.join(os.path.dirname(out_path), "model_weights.tsv"))
     return best_iter
 
 
@@ -756,6 +780,7 @@ def backtest_trailing(df, feats, backtest_days):
     p_sn = seasonal_naive(df[df[DATE] <= cutoff], test, season=7)
     print("\n========== 1-STEP-AHEAD BACKTEST ==========")
     _metric_table(y_true, {"LightGBM (global)": p_lgb, "SeasonalNaive(7)": p_sn})
+    print_model_weights(model, feats)
     return best_iter
 
 
@@ -814,6 +839,7 @@ def forecast_future(df, feats, horizon, best_iter, out_path,
         print(f"[forecast] wrote per-day explainability -> {ep}")
     print("\nForecast sample:")
     print(forecast_output.head(10).to_string(index=False))
+    print_model_weights(model, feats, os.path.join(os.path.dirname(out_path), "model_weights.tsv"))
     return forecast_output
 
 
