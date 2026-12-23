@@ -74,6 +74,7 @@ HOLIDAY_COLS = ["is_holiday", "is_holiday_eve", "is_holiday_next",
 # exist in India and are fixed at 0; the New Year window is real. They are kept so the
 # model's feature set (and its results) stay unchanged.
 SEASON_COLS = ["is_golden_week", "is_obon", "is_year_end_new_year"]
+MIN_ROUNDS = 0         # --min-rounds: retrain with at least this many rounds
 
 
 # --------------------------------------------------------------------------- #
@@ -644,6 +645,11 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0,
 
     model = train_lgb(tr, feats, val)
     best_iter = model.best_iteration or model.current_iteration()
+    if MIN_ROUNDS and best_iter < MIN_ROUNDS:
+        print(f"[backtest] early stopping kept {best_iter} rounds; retraining with "
+              f"--min-rounds {MIN_ROUNDS}")
+        model = train_lgb(tr, feats, None, num_boost_round=MIN_ROUNDS)
+        best_iter = MIN_ROUNDS
 
     base_attrs = {"origin": df.attrs.get("origin", df[DATE].min())}
 
@@ -899,7 +905,11 @@ def main():
                          "the refit-on-all-data model matches what that prior "
                          "run already produced, instead of drifting from an "
                          "independently-recomputed best_iter.")
+    ap.add_argument("--min-rounds", type=int, default=0,
+                    help="If early stopping keeps fewer boosting rounds, retrain with this many")
     args = ap.parse_args()
+    global MIN_ROUNDS
+    MIN_ROUNDS = args.min_rounds
     os.makedirs(args.outdir, exist_ok=True)
     agg = load_and_aggregate(args.input)
     print(f"[data] {args.input}: ship_day {agg[DATE].min().date()}..{agg[DATE].max().date()} "
