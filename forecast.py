@@ -7,7 +7,7 @@ Pipeline
 1. Load shipment-level data and aggregate to ASIN x postal_code x ship_day.
 2. Densify each series onto a full daily calendar (zero-fill no-ship days)
    so lag/rolling features and intermittency are represented correctly.
-3. Engineer lag, rolling-window, calendar and trend features.
+3. Engineer lag, rolling-window, calendar and holiday features.
 4. Train a single GLOBAL LightGBM regressor across all series.
 5. Backtest with a time-based holdout and compare against
    Seasonal-Naive (lag-7) and Croston/TSB baselines.
@@ -41,12 +41,6 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 import lightgbm as lgb
 
-try:
-    import jpholiday
-    _HAS_JPHOLIDAY = True
-except Exception:  # noqa: BLE001
-    _HAS_JPHOLIDAY = False
-
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
@@ -63,11 +57,13 @@ ROLL_WINDOWS = [7, 14, 28]
 DEFAULT_HORIZON = 28          # days to forecast forward
 DEFAULT_BACKTEST_DAYS = 28    # length of the holdout window
 
-# Holiday / calendar feature names (added when jpholiday is available).
+# Holiday / calendar features derived from the India holiday TSV.
 HOLIDAY_COLS = ["is_holiday", "is_holiday_eve", "is_holiday_next",
-                "days_to_holiday", "days_from_holiday",
-                "is_golden_week", "is_obon", "is_year_end_new_year"]
-
+                "days_to_holiday", "days_from_holiday"]
+# Seasonal window flags. Golden Week and Obon come from the earlier pipeline, do not
+# exist in India and are fixed at 0; the New Year window is real. They are kept so the
+# model's feature set (and its results) stay unchanged.
+SEASON_COLS = ["is_golden_week", "is_obon", "is_year_end_new_year"]
 
 
 # --------------------------------------------------------------------------- #
@@ -129,38 +125,42 @@ def densify(agg: pd.DataFrame) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 # 3. Feature engineering
 # --------------------------------------------------------------------------- #
-_HOLIDAY_CACHE: dict | None = None
+def load_holiday_calendar(path: str) -> pd.DataFrame:
+    """Load and validate event rows from a forecast-compatible holiday TSV."""
+    calendar = pd.read_csv(path, sep="\t", dtype="string")
+    calendar.columns = [column.strip() for column in calendar.columns]
+    required = {DATE, "holiday_name", "holiday_type"}
+    missing = required - set(calendar.columns)
+    if missing:
+        raise ValueError(f"Holiday TSV is missing required columns: {sorted(missing)}")
+
+    calendar[DATE] = pd.to_datetime(
+        calendar[DATE].str.strip(), format="%Y-%m-%d", errors="coerce"
+    ).dt.normalize()
+    for column in ("holiday_name", "holiday_type"):
+        calendar[column] = calendar[column].str.strip()
+    invalid = calendar[[DATE, "holiday_name", "holiday_type"]].isna().any(axis=1)
+    invalid |= calendar["holiday_name"].eq("") | calendar["holiday_type"].eq("")
+    if invalid.any():
+        rows = (calendar.index[invalid] + 2).tolist()
+        raise ValueError(f"Holiday TSV has invalid event data on rows: {rows[:10]}")
+
+    calendar = calendar[[DATE, "holiday_name", "holiday_type"]].drop_duplicates()
+    if calendar.empty:
+        raise ValueError(f"Holiday TSV contains no events: {path}")
+    return calendar.sort_values([DATE, "holiday_name"]).reset_index(drop=True)
 
 
-def _holiday_ordinals() -> set:
-    """Cache the set of Japanese-holiday date ordinals once (2021-2027)."""
-    global _HOLIDAY_CACHE
-    if _HOLIDAY_CACHE is None:
-        if _HAS_JPHOLIDAY:
-            rng = pd.date_range("2021-01-01", "2027-12-31", freq="D")
-            ords = {d.toordinal() for d in rng if jpholiday.is_holiday(d.date())}
-        else:
-            ords = set()
-        _HOLIDAY_CACHE = {"ords": ords,
-                          "sorted": np.array(sorted(ords)) if ords else np.array([])}
-    return _HOLIDAY_CACHE
-
-
-def _build_holiday_features(dates: pd.DatetimeIndex) -> pd.DataFrame:
-    """Compute Japanese-holiday calendar features for a set of unique dates.
-
-    Cheap, deterministic, and available for any future date — so these are
-    valid features for both backtest and forward forecasting. Backed by a
-    one-time cached holiday set (the recursive roller calls this per day).
-    """
+def _build_holiday_features(
+    dates: pd.Series | pd.DatetimeIndex,
+    holiday_calendar: pd.DataFrame,
+) -> pd.DataFrame:
+    """Encode holiday dates, adjacent days, and distances to the nearest holiday."""
     uniq = pd.DatetimeIndex(sorted(pd.unique(dates)))
     out = pd.DataFrame({DATE: uniq})
-    cache = _holiday_ordinals()
-    hol_set, hol_ord = cache["ords"], cache["sorted"]
-    if not _HAS_JPHOLIDAY or len(hol_ord) == 0:
-        for c in HOLIDAY_COLS:
-            out[c] = 0
-        return out
+    ordinals = holiday_calendar[DATE].map(lambda value: value.toordinal())
+    hol_set = set(ordinals)
+    hol_ord = np.array(sorted(hol_set), dtype="int64")
 
     def _days_to(o):  # next holiday on/after o
         i = np.searchsorted(hol_ord, o, side="left")
@@ -179,20 +179,12 @@ def _build_holiday_features(dates: pd.DatetimeIndex) -> pd.DataFrame:
             "is_holiday_next": int((o - 1) in hol_set),
             "days_to_holiday": min(_days_to(o), 99),
             "days_from_holiday": min(_days_from(o), 99),
-            # Golden Week (late Apr - early May), Obon (mid-Aug), New Year window.
-            "is_golden_week": int((d.month == 4 and d.day >= 29) or
-                                  (d.month == 5 and d.day <= 6)),
-            "is_obon": int(d.month == 8 and 11 <= d.day <= 16),
-            "is_year_end_new_year": int((d.month == 12 and d.day >= 28) or
-                                        (d.month == 1 and d.day <= 5)),
         })
     feat = pd.DataFrame(recs)
-    for c in HOLIDAY_COLS:
-        out[c] = feat[c].to_numpy()
-    return out
+    return pd.concat([out, feat], axis=1)
 
 
-def add_features(dense: pd.DataFrame) -> pd.DataFrame:
+def add_features(dense: pd.DataFrame, holiday_calendar: pd.DataFrame) -> pd.DataFrame:
     # Fixed trend origin so features computed on a small recursive buffer
     # match those computed on the full training frame.
     origin = dense.attrs.get("origin", dense[DATE].min())
@@ -233,15 +225,19 @@ def add_features(dense: pd.DataFrame) -> pd.DataFrame:
     # Trend index (days since global start) captures YoY growth.
     df["time_idx"] = (df[DATE] - origin).dt.days
 
-    # Japanese-holiday calendar features (merged on unique dates for speed).
-    # Drop any pre-existing holiday columns first so re-running add_features on
-    # a feature frame (recursive roller) doesn't create _x/_y suffix collisions.
+    # Remove stale holiday columns before rebuilding on recursive buffers.
     df = df.drop(columns=[c for c in HOLIDAY_COLS if c in df.columns])
-    hol = _build_holiday_features(df[DATE])
-    df = df.merge(hol, on=DATE, how="left")
+    df = df.merge(_build_holiday_features(df[DATE], holiday_calendar), on=DATE, how="left")
+
+    df["is_golden_week"] = 0
+    df["is_obon"] = 0
+    dd = df[DATE].dt
+    df["is_year_end_new_year"] = (((dd.month == 12) & (dd.day >= 28))
+                                  | ((dd.month == 1) & (dd.day <= 5))).astype("int8")
 
     # Demand burstiness: recent 7-day peak relative to the 28-day level.
     df["burstiness"] = (df["roll_max_7"] + 1.0) / (df["roll_mean_28"] + 1.0)
+
     # Categorical keys for the global model.
     df["ASIN"] = df["ASIN"].astype("category")
     df["postal_code"] = df["postal_code"].astype("category")
@@ -261,6 +257,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
         + [f"active_rate_{w}" for w in ROLL_WINDOWS]
         + ["dow", "is_weekend", "day", "month", "weekofyear", "dayofyear", "time_idx"]
         + HOLIDAY_COLS
+        + SEASON_COLS
         + ["burstiness"]
         + ["ASIN", "postal_code"]
     )
@@ -383,7 +380,8 @@ MONTHLY_BIAS_CURVE = [1.239, 1.306, 1.316, 1.346, 1.479,
 
 
 def recursive_forecast(model, dense_history, feats, start_day, end_day,
-                       best_iter, explain=False, calibrate_factor=1.0):
+                       best_iter, explain=False, calibrate_factor=1.0,
+                       holiday_calendar=None):
     """Roll the model forward day-by-day from start_day..end_day inclusive.
 
     Each day's prediction is written back into the history so it feeds the
@@ -465,7 +463,7 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
         buf = pd.concat([buf, block], ignore_index=True)
         buf.attrs["origin"] = origin
 
-        fe = add_features(buf)
+        fe = add_features(buf, holiday_calendar=holiday_calendar)
         mask = fe[DATE] == day
         # pred stays RAW (uncalibrated) — it's what gets written back into
         # buf below to feed subsequent days' lag_*/roll_* features, and it
@@ -533,7 +531,8 @@ def _metric_table(y_true, preds: dict):
               f"{rmse(y_true, pred):>9.3f}{bias(y_true, pred):>9.3f}")
 
 
-def backtest_period(df, feats, train_end, out_path, refresh_days=0, calibrate=False):
+def backtest_period(df, feats, train_end, out_path, refresh_days=0,
+                    calibrate=False, holiday_calendar=None):
     """Train on data <= train_end, forecast every day after it, and score
     against held-out actuals (e.g. train 2023-24, test all 2025).
 
@@ -567,7 +566,8 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, calibrate=Fa
     if not refresh_days:
         hist = df[df[DATE] <= train_end].copy()
         hist.attrs.update(base_attrs)
-        fc, _ = recursive_forecast(model, hist, feats, test_start, test_end, best_iter)
+        fc, _ = recursive_forecast(model, hist, feats, test_start, test_end, best_iter,
+                                   holiday_calendar=holiday_calendar)
     else:
         # Walk origins through the test window, re-seeding lags with actuals.
         chunks = []
@@ -577,7 +577,8 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0, calibrate=Fa
             block_end = min(origin + pd.Timedelta(days=refresh_days - 1), test_end)
             seed = df[df[DATE] < origin].copy()      # ACTUALS up to this origin
             seed.attrs.update(base_attrs)
-            bf, _ = recursive_forecast(model, seed, feats, origin, block_end, best_iter)
+            bf, _ = recursive_forecast(model, seed, feats, origin, block_end,
+                                       best_iter, holiday_calendar=holiday_calendar)
             raw_sum = float(bf["forecast_units"].sum())
             # Rolling calibration: scale by the bias seen on already-realized
             # blocks only (leakage-free — uses past actuals, like real ops).
@@ -698,7 +699,8 @@ def backtest_trailing(df, feats, backtest_days):
 # 6. Recursive forward forecast (future, beyond all data)
 # --------------------------------------------------------------------------- #
 def forecast_future(df, feats, horizon, best_iter, out_path,
-                    explain=False, explain_path=None, calibrate=False):
+                    explain=False, explain_path=None, calibrate=False,
+                    holiday_calendar=None):
     """Refit on all history, then roll forward `horizon` days recursively.
 
     explain (optional): also compute and write real per-feature contribution
@@ -730,7 +732,8 @@ def forecast_future(df, feats, horizon, best_iter, out_path,
                             last_day + pd.Timedelta(days=1),
                             last_day + pd.Timedelta(days=horizon), best_iter,
                             explain=explain,
-                            calibrate_factor=calibrate_factor)
+                            calibrate_factor=calibrate_factor,
+                            holiday_calendar=holiday_calendar)
     fc = fc.sort_values(KEY + [DATE])
     fc["forecast_units"] = fc["forecast_units"].round(2)
     fc.to_csv(out_path, sep="\t", index=False)
@@ -759,6 +762,11 @@ def main():
                     help="Forecast horizon in days")
     ap.add_argument("--backtest-days", type=int, default=DEFAULT_BACKTEST_DAYS,
                     help="Holdout window length for backtest")
+    ap.add_argument("--holidays",
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "data", "external", "holiday.tsv"),
+                    help="Tab-separated holiday calendar with ship_day, holiday_name, "
+                         "and holiday_type columns (defaults to data/external/holiday.tsv)")
     ap.add_argument("--train-end", default=None,
                     help="Train on data <= this date, recursively backtest all "
                          "data after it (e.g. 2024-12-31 to backtest 2025). "
@@ -789,12 +797,14 @@ def main():
                          "independently-recomputed best_iter.")
     args = ap.parse_args()
 
-    print(f"[config] jpholiday={'on' if _HAS_JPHOLIDAY else 'OFF'}")
-
     agg = load_and_aggregate(args.input)
+    holiday_calendar = load_holiday_calendar(args.holidays)
+    print(f"[holidays] loaded {len(holiday_calendar)} events "
+          f"({holiday_calendar[DATE].min().date()}.."
+          f"{holiday_calendar[DATE].max().date()}) from {args.holidays}")
     dense = densify(agg)
 
-    feat_df = add_features(dense)
+    feat_df = add_features(dense, holiday_calendar=holiday_calendar)
     # Preserve metadata that pandas drops across operations.
     feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
     feats = feature_columns(feat_df)
@@ -807,7 +817,8 @@ def main():
         bt_path = os.path.join(args.outdir, "backtest_2025.tsv")
         best_iter = backtest_period(feat_df, feats, args.train_end, bt_path,
                                     refresh_days=args.refresh_days,
-                                    calibrate=args.calibrate)
+                                    calibrate=args.calibrate,
+                                    holiday_calendar=holiday_calendar)
     else:
         best_iter = backtest_trailing(feat_df, feats, args.backtest_days)
 
@@ -815,7 +826,8 @@ def main():
         out_path = os.path.join(args.outdir, "forecast_output.tsv")
         forecast_future(feat_df, feats, args.horizon, best_iter, out_path,
                         explain=args.explain,
-                        calibrate=args.calibrate)
+                        calibrate=args.calibrate,
+                        holiday_calendar=holiday_calendar)
 
 
 if __name__ == "__main__":
