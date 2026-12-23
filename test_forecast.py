@@ -77,5 +77,17 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(b[forecast.TARGET].tolist(), [0.0, 0.0, 1.0, 0.0])
 
 
+class RollingFeatureTests(unittest.TestCase):
+    def test_windows_stay_within_each_series(self):
+        days = pd.date_range("2026-01-01", periods=5)
+        frame = pd.concat([series(days, target=10.0, sku="A"), series(days, target=0.0, sku="B")])
+        f = forecast.add_features(frame, forecast.load_holiday_calendar(HOLIDAYS))
+        b = f[f["ASIN"] == "B"]
+        # B's first day has no history: nothing may leak in from the end of series A.
+        self.assertTrue(pd.isna(b["roll_mean_7"].iloc[0]))
+        self.assertEqual(b["roll_max_28"].iloc[1:].tolist(), [0.0] * 4)
+        self.assertEqual(b["active_rate_7"].iloc[1:].tolist(), [0.0] * 4)
+
+
 if __name__ == "__main__":
     unittest.main()
