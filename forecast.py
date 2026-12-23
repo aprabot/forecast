@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Forecast shipped units at the ASIN x postal_code x day grain.
+Forecast daily shipped units per SKU x postal_code (or SKU x site: put the site code in
+the postal_code column).
 
 Pipeline
 --------
-1. Load shipment-level data and aggregate to ASIN x postal_code x ship_day.
-2. Densify each series onto a full daily calendar (zero-fill no-ship days)
-   so lag/rolling features and intermittency are represented correctly.
+1. Load shipment-level data and aggregate to SKU x postal_code x ship_day.
+2. Densify every series onto the full daily calendar from the first data day
+   (zero-fill no-ship days) so lag/rolling features represent daily history.
 3. Engineer lag, rolling-window, calendar and holiday features.
 4. Train a single GLOBAL LightGBM regressor across all series.
 5. Backtest with a time-based holdout and compare against
@@ -15,16 +16,14 @@ Pipeline
 
 Why this model
 --------------
-EDA showed 217 heterogeneous series (smooth -> lumpy), strong lag-1/lag-7
-autocorrelation, weekly + annual seasonality, and ~25%/yr upward trend.
-A single global gradient-boosted model shares strength across series,
-handles intermittency via zero-valued targets, and captures trend +
-seasonality through engineered features. See README docstring for rationale.
+A single global gradient-boosted model shares strength across many sparse,
+intermittent series, handles zero-sales days through zero-valued targets, and
+captures trend and seasonality through engineered features.
 
 Usage
 -----
-    python forecast.py --input /Users/apurv/Downloads/With_Price.tsv
-    python forecast.py --input ... --horizon 28
+    python forecast.py --input sales.tsv --train-end 2026-08-25 --refresh-days 28
+    python forecast.py --input sales.tsv --as-of 2026-11-26 --horizon 28
 """
 
 from __future__ import annotations
@@ -44,9 +43,20 @@ import lightgbm as lgb
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
-KEY = ["ASIN", "postal_code"]
+KEY = ["ASIN", "postal_code"]   # one series per SKU x postal code (or site)
 TARGET = "shipment_units"
 DATE = "ship_day"
+PRODUCT_ID_OUTPUT_NAME = "ASIN"
+
+
+def display_column_name(column: str) -> str:
+    return PRODUCT_ID_OUTPUT_NAME if column == "ASIN" else column
+
+
+def rename_output_keys(frame: pd.DataFrame) -> pd.DataFrame:
+    """Name the product column as the input did (SKU or ASIN)."""
+    return frame.rename(columns={"ASIN": PRODUCT_ID_OUTPUT_NAME})
+
 
 LAGS = [1, 2, 3, 7, 14, 21, 28]
 # Yearly-seasonality lags: same day / same weekday window one year back.
@@ -69,8 +79,24 @@ SEASON_COLS = ["is_golden_week", "is_obon", "is_year_end_new_year"]
 # --------------------------------------------------------------------------- #
 # 1. Load & aggregate
 # --------------------------------------------------------------------------- #
+def parse_ship_days(raw: pd.Series, source: str) -> pd.Series:
+    """Parse ship_day strictly as ISO YYYY-MM-DD.
+
+    Fails loudly instead of silently dropping rows: the client's source Excel
+    once had DD-MM-YYYY text partly auto-converted by Excel into swapped
+    month/day dates, so any non-ISO value means the TSV export went wrong."""
+    text = raw.astype("string").str.strip()
+    parsed = pd.to_datetime(text, format="%Y-%m-%d", errors="coerce")
+    bad = parsed.isna()
+    if bad.any():
+        examples = text[bad].drop_duplicates().head(5).tolist()
+        raise ValueError(f"{source}: {int(bad.sum()):,} ship_day value(s) are not "
+                         f"YYYY-MM-DD, e.g. {examples}. Re-export the data with ISO dates.")
+    return parsed.dt.normalize()
+
+
 def load_and_aggregate(input_path: str) -> pd.DataFrame:
-    """Read shipment-level TSV and aggregate to ASIN x postal_code x day.
+    """Read shipment-level TSV and aggregate to SKU x postal_code x day.
 
     If the file is already aggregated (has shipment_units), it is used as-is.
     """
@@ -79,13 +105,25 @@ def load_and_aggregate(input_path: str) -> pd.DataFrame:
                                                   "ASIN": "string"})
     df.columns = [c.strip() for c in df.columns]
 
-    # Normalize column naming between raw and pre-aggregated inputs.
-    if "asin" in df.columns and "ASIN" not in df.columns:
-        df = df.rename(columns={"asin": "ASIN"})
+    # Keep ASIN as the internal key while preserving the source label in outputs.
+    global PRODUCT_ID_OUTPUT_NAME
+    product_alias = next(
+        (alias for alias in ("asin", "SKU", "sku")
+         if alias in df.columns and "ASIN" not in df.columns),
+        None,
+    )
+    PRODUCT_ID_OUTPUT_NAME = (
+        "SKU" if product_alias in ("SKU", "sku") else "ASIN"
+    )
+    if product_alias is not None:
+        df = df.rename(columns={product_alias: "ASIN"})
+    missing_keys = [column for column in KEY if column not in df.columns]
+    if missing_keys:
+        raise ValueError(f"Input is missing columns: {missing_keys}")
     unit_col = "shipped_units" if "shipped_units" in df.columns else TARGET
     df = df.rename(columns={unit_col: TARGET})
 
-    df[DATE] = pd.to_datetime(df[DATE], errors="coerce").dt.normalize()
+    df[DATE] = parse_ship_days(df[DATE], input_path)
     for c in KEY:
         df[c] = df[c].astype("string").str.strip()
     df[TARGET] = pd.to_numeric(df[TARGET], errors="coerce")
@@ -102,9 +140,16 @@ def load_and_aggregate(input_path: str) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 # 2. Densify onto full daily calendar
 # --------------------------------------------------------------------------- #
-def densify(agg: pd.DataFrame) -> pd.DataFrame:
-    """Reindex every series to the full daily calendar, zero-filling units."""
+def densify(agg: pd.DataFrame, end_date: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Zero-fill every series on the full daily calendar, from the first data day.
+
+    Series that first sell later (new SKUs or sites) get zeros before their first sale,
+    so they are forecast too.
+    """
     start, end = agg[DATE].min(), agg[DATE].max()
+    if end_date is not None:
+        end = max(end, pd.Timestamp(end_date).normalize())
+
     full_idx = pd.date_range(start, end, freq="D", name=DATE)
 
     frames = []
@@ -492,7 +537,7 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
             for i in range(contrib.shape[0]):
                 row_contrib = contrib[i, :-1]
                 top_idx = np.argsort(-np.abs(row_contrib))[:5]
-                top = [{"feature": feats[j],
+                top = [{"feature": display_column_name(feats[j]),
                         "pct_effect": round(float(np.expm1(row_contrib[j])) * 100, 1)}
                        for j in top_idx]
                 asin = rows_meta.loc[i, "ASIN"]
@@ -640,7 +685,8 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0,
     print(mt.to_string())
 
     # Feature importance.
-    imp = pd.DataFrame({"feature": model.feature_name(),
+    imp = pd.DataFrame({"feature": [display_column_name(name)
+                                    for name in model.feature_name()],
                         "gain": model.feature_importance("gain")}
                        ).sort_values("gain", ascending=False).head(15)
     print("\nTop 15 features by gain:")
@@ -649,8 +695,10 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0,
     # Save daily forecast vs actual for inspection.
     merged = merged.sort_values(KEY + [DATE])
     merged["forecast_units"] = merged["forecast_units"].round(2)
-    merged[KEY + [DATE, TARGET, "forecast_units"]].rename(
-        columns={TARGET: "actual_units"}).to_csv(out_path, sep="\t", index=False)
+    backtest_output = merged[KEY + [DATE, TARGET, "forecast_units"]]
+    backtest_output = backtest_output.rename(
+        columns={TARGET: "actual_units"})
+    rename_output_keys(backtest_output).to_csv(out_path, sep="\t", index=False)
     print(f"\n[backtest] wrote daily forecast vs actual -> {out_path}")
 
     # Sidecar with the actual run config, so downstream report generators can
@@ -736,7 +784,10 @@ def forecast_future(df, feats, horizon, best_iter, out_path,
                             holiday_calendar=holiday_calendar)
     fc = fc.sort_values(KEY + [DATE])
     fc["forecast_units"] = fc["forecast_units"].round(2)
-    fc.to_csv(out_path, sep="\t", index=False)
+    forecast_output = rename_output_keys(
+        fc[KEY + [DATE, "forecast_units"]]
+    )
+    forecast_output.to_csv(out_path, sep="\t", index=False)
     print(f"\n[forecast] wrote {len(fc):,} rows ({horizon} days x "
           f"{df[KEY].drop_duplicates().shape[0]} series) -> {out_path}")
     if explain and explain_data is not None:
@@ -746,22 +797,33 @@ def forecast_future(df, feats, horizon, best_iter, out_path,
             json.dump(explain_data, fh)
         print(f"[forecast] wrote per-day explainability -> {ep}")
     print("\nForecast sample:")
-    print(fc.head(10).to_string(index=False))
-    return fc
+    print(forecast_output.head(10).to_string(index=False))
+    return forecast_output
 
 
 # --------------------------------------------------------------------------- #
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--input", default="/Users/apurv/Downloads/With_Price.tsv",
-                    help="Shipment-level or pre-aggregated TSV")
-    ap.add_argument("--outdir", default=os.path.dirname(os.path.abspath(__file__)),
+    ap.add_argument("--input",
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "data", "client", "with_price.tsv"),
+                    help="Shipment-level or pre-aggregated TSV "
+                         "(defaults to data/client/with_price.tsv)")
+    ap.add_argument("--outdir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs"),
                     help="Directory for output files")
+    ap.add_argument("--backtest-out", default="backtest.tsv",
+                    help="Output filename (inside --outdir) for --train-end backtest TSV "
+                         "(defaults to backtest.tsv)")
     ap.add_argument("--horizon", type=int, default=DEFAULT_HORIZON,
                     help="Forecast horizon in days")
     ap.add_argument("--backtest-days", type=int, default=DEFAULT_BACKTEST_DAYS,
                     help="Holdout window length for backtest")
+    ap.add_argument("--as-of", default=None,
+                    help="Exclude shipment rows after this date and include zero-shipment "
+                         "days through it (YYYY-MM-DD)")
+    ap.add_argument("--start-date", default=None,
+                    help="Exclude shipment rows before this date (YYYY-MM-DD)")
     ap.add_argument("--holidays",
                     default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                          "data", "external", "holiday.tsv"),
@@ -796,25 +858,44 @@ def main():
                          "run already produced, instead of drifting from an "
                          "independently-recomputed best_iter.")
     args = ap.parse_args()
-
+    os.makedirs(args.outdir, exist_ok=True)
     agg = load_and_aggregate(args.input)
+    print(f"[data] {args.input}: ship_day {agg[DATE].min().date()}..{agg[DATE].max().date()} "
+          f"({agg[DATE].nunique()} days with shipments)")
     holiday_calendar = load_holiday_calendar(args.holidays)
     print(f"[holidays] loaded {len(holiday_calendar)} events "
           f"({holiday_calendar[DATE].min().date()}.."
           f"{holiday_calendar[DATE].max().date()}) from {args.holidays}")
-    dense = densify(agg)
+    start_date = pd.to_datetime(args.start_date).normalize() if args.start_date else None
+    as_of = pd.to_datetime(args.as_of).normalize() if args.as_of else None
+    if start_date is not None and as_of is not None and start_date > as_of:
+        raise ValueError("--start-date must be on or before --as-of")
+    if start_date is not None or as_of is not None:
+        before = len(agg)
+        date_mask = pd.Series(True, index=agg.index)
+        if start_date is not None:
+            date_mask &= agg[DATE] >= start_date
+        if as_of is not None:
+            date_mask &= agg[DATE] <= as_of
+        agg = agg.loc[date_mask].copy()
+        if agg.empty:
+            raise ValueError("The requested --start-date/--as-of range leaves no shipment rows")
+        print(f"[data] range {agg[DATE].min().date()}..{agg[DATE].max().date()} "
+              f"excluded {before - len(agg):,} out-of-range rows")
+    dense = densify(agg, end_date=as_of)
 
     feat_df = add_features(dense, holiday_calendar=holiday_calendar)
     # Preserve metadata that pandas drops across operations.
     feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
     feats = feature_columns(feat_df)
-    print(f"[features] {len(feats)} features: {feats}")
+    print(f"[features] {len(feats)} features: "
+          f"{[display_column_name(feature) for feature in feats]}")
 
     if args.best_iter is not None:
         best_iter = args.best_iter
         print(f"[config] skipping backtest — using given --best-iter {best_iter}")
     elif args.train_end:
-        bt_path = os.path.join(args.outdir, "backtest_2025.tsv")
+        bt_path = os.path.join(args.outdir, args.backtest_out)
         best_iter = backtest_period(feat_df, feats, args.train_end, bt_path,
                                     refresh_days=args.refresh_days,
                                     calibrate=args.calibrate,

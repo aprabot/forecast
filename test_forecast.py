@@ -44,5 +44,38 @@ class HolidayFeatureTests(unittest.TestCase):
                 forecast.load_holiday_calendar(path)
 
 
+class DateParsingTests(unittest.TestCase):
+    def test_iso_dates_parse_unchanged(self):
+        raw = pd.Series(["2025-11-26", "2026-05-12", "2026-12-05"])
+        parsed = forecast.parse_ship_days(raw, "test")
+        self.assertEqual([str(d.date()) for d in parsed],
+                         ["2025-11-26", "2026-05-12", "2026-12-05"])
+
+    def test_non_iso_dates_fail_loudly(self):
+        with self.assertRaises(ValueError):
+            forecast.parse_ship_days(pd.Series(["2025-11-26", "26-11-2025"]), "test")
+
+
+class LoadTests(unittest.TestCase):
+    def test_price_columns_are_ignored_and_units_summed(self):
+        raw = pd.DataFrame({"ship_day": ["2026-01-01", "2026-01-01"], "SKU": ["A", "A"],
+                            "postal_code": ["S1", "S1"], "shipped_units": [1, 2],
+                            "avg_our_price": [10.0, 12.0], "avg_discount_amt": [1.0, 0.0]})
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sales.tsv")
+            raw.to_csv(path, sep="\t", index=False)
+            agg = forecast.load_and_aggregate(path)
+        self.assertEqual(sorted(agg.columns), sorted(forecast.KEY + [forecast.DATE, forecast.TARGET]))
+        self.assertEqual(agg[forecast.TARGET].tolist(), [3])
+        self.assertEqual(forecast.PRODUCT_ID_OUTPUT_NAME, "SKU")
+
+    def test_series_are_zero_filled_through_as_of(self):
+        agg = pd.concat([series(pd.to_datetime(["2026-01-01"]), sku="A"),
+                         series(pd.to_datetime(["2026-01-03"]), sku="B")])
+        dense = forecast.densify(agg, end_date=pd.Timestamp("2026-01-04"))
+        b = dense[dense["ASIN"] == "B"]
+        self.assertEqual(b[forecast.TARGET].tolist(), [0.0, 0.0, 1.0, 0.0])
+
+
 if __name__ == "__main__":
     unittest.main()
