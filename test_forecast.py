@@ -121,14 +121,15 @@ class DeliveryFeatureTests(unittest.TestCase):
 class PlannedDeliveryTests(unittest.TestCase):
     AS_OF = "2026-03-01"
 
-    def load(self, rows, horizon=28, columns=baseline.DELIVERY_COLS, lead_time_days=None):
+    def load(self, rows, horizon=28, columns=baseline.DELIVERY_COLS, lead_time_days=None,
+             gaps=None):
         sku_site = pd.DataFrame({"ship_day": ["2026-02-01", "2026-02-01", "2026-03-10"],
                                  "SKU": ["A", "B", "C"], "postal_code": ["S1", "S2", "S1"]})
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "orders.tsv")
             pd.DataFrame(rows, columns=columns).to_csv(path, sep="\t", index=False)
             return baseline.load_planned_deliveries(path, self.AS_OF, horizon, sku_site,
-                                                    lead_time_days)
+                                                    lead_time_days, lambda: gaps)
 
     def test_future_deliveries_are_not_known_by_default(self):
         args = baseline.forecast_args("r.tsv", "i.tsv")
@@ -166,13 +167,51 @@ class PlannedDeliveryTests(unittest.TestCase):
                                     lead_time_days=14)
         self.assertEqual(only_order_date["receipt_date"].tolist(), ["2026-03-11"])
 
-    def test_missing_dates_or_lead_time_are_rejected(self):
+    def test_missing_or_bad_dates_are_rejected(self):
         columns = baseline.DELIVERY_COLS + ["order_date"]
-        with self.assertRaisesRegex(ValueError, "lead-time-days"):
-            self.load([["", "S1", "A", "10", "2026-02-25"]], columns=columns)
+        with self.assertRaises(ValueError):                      # no order date to count from
+            self.load([["", "S1", "A", "10", ""]], columns=columns, lead_time_days=14)
         for receipt, order in [("", ""), ("", "25-02-2026"), ("soon", "2026-02-25")]:
             with self.subTest(receipt=receipt, order=order), self.assertRaises(ValueError):
                 self.load([[receipt, "S1", "A", "10", order]], columns=columns, lead_time_days=14)
+
+    def gaps(self, rows, as_of="2026-03-01"):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "receipts.tsv")
+            pd.DataFrame(rows, columns=["receipt_date", "site_code", "vendor_code"]).to_csv(
+                path, sep="\t", index=False)
+            return baseline.delivery_gaps(path, as_of)
+
+    def test_gap_between_deliveries_per_vendor(self):
+        g = self.gaps([["2025-10-01", "S1", "V1"],                               # too old
+                       ["2026-01-10", "S1", "V1"], ["2026-01-12", "S1", "V1"],   # one delivery
+                       ["2026-01-30", "S1", "V1"], ["2026-02-09", "S1", "V1"],
+                       ["2026-03-05", "S1", "V1"],                               # after as_of
+                       ["2026-02-20", "S2", "V2"]])                              # no gap of its own
+        self.assertEqual(g.loc["S1", "lead_days"], 15)                           # 20 and 10 days
+        self.assertAlmostEqual(g.loc["S1", "sd_days"], 7.07, places=2)
+        self.assertEqual(str(g.loc["S1", "previous"].date()), "2026-02-09")
+        self.assertEqual(g.loc["S2", "lead_days"], 15)                           # all vendors
+        self.assertEqual(str(g.loc["S2", "previous"].date()), "2026-02-20")
+        with self.assertRaisesRegex(ValueError, "lead-time-days"):
+            self.gaps([["2026-02-20", "S2", "V2"]])
+
+    def test_undated_orders_arrive_one_gap_after_the_previous_delivery(self):
+        gaps = pd.DataFrame({"previous": pd.to_datetime(["2026-02-20", "2026-01-01"]),
+                             "lead_days": [14.6, 10.0]}, index=["S1", "S2"])
+        columns = baseline.DELIVERY_COLS + ["order_date"]
+        plan = self.load([["", "S1", "A", "10", ""],             # 20 Feb + 15 days
+                          ["", "S2", "B", "20", ""],             # overdue: the next day
+                          ["", "S1", "A", "30", "2026-02-27"],   # its own order date
+                          ["2026-03-20", "S1", "A", "40", ""]],  # a given arrival date wins
+                         columns=columns, gaps=gaps)
+        self.assertEqual(plan["receipt_date"].tolist(),
+                         ["2026-03-07", "2026-03-02", "2026-03-14", "2026-03-20"])
+        no_dates = self.load([["S1", "A", "10"]], columns=baseline.DELIVERY_COLS[1:], gaps=gaps)
+        self.assertEqual(no_dates["receipt_date"].tolist(), ["2026-03-07"])
+        for row in (["", "S1", "A", "10", "25-02-2026"], ["", "S9", "A", "10", ""]):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.load([row], columns=columns, gaps=gaps)
 
     def test_orders_replace_later_rows_of_the_receipts_file(self):
         plan = self.load([["2026-03-05", "S1", "A", "10"]])

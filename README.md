@@ -41,9 +41,11 @@ columns `receipt_date` (expected arrival), `site_code`, `SKU` and `units_receive
 uv run python baseline.py forecast --as-of 2026-11-26 --planned-deliveries orders.tsv
 ```
 
-If an order has no arrival date yet, leave `receipt_date` empty, add an `order_date` column and give
-the average lead time, for example `--lead-time-days 14`: the order is then expected 14 days after
-its order date. Use a longer lead time to see a late case.
+If an order has no arrival date, leave `receipt_date` empty: it is estimated. The order is expected
+one average delivery gap after its `order_date` or, without one, after the vendor's previous
+delivery. The gap is measured per vendor over the last 3 months of `receipts.tsv`. `--arrival early`
+or `--arrival late` moves the estimate by one standard deviation, and `--lead-time-days 14` uses a
+known lead time instead.
 
 `backtest --deliveries known` shows the model the deliveries that really arrived. That is the best
 case, not the accuracy to expect live.
