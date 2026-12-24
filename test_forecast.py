@@ -116,5 +116,32 @@ class DeliveryFeatureTests(unittest.TestCase):
             pd.testing.assert_frame_equal(cut[cols], full[cols].iloc[:n])
 
 
+class TrainMinStockTests(unittest.TestCase):
+    def setUp(self):
+        self.previous_idx = forecast.STOCKOUT_IDX
+
+    def tearDown(self):
+        forecast.STOCKOUT_IDX = self.previous_idx
+
+    def test_stockout_days_left_out_of_training_only(self):
+        days = pd.date_range("2026-01-01", periods=40, freq="D")
+        df = series(days, target=0.0).astype({"ASIN": "string", "postal_code": "string"})
+        df["lag_28"] = df[forecast.TARGET].shift(28)
+        iv = pd.DataFrame({"date": days.strftime("%Y-%m-%d"), "site_code": "S1", "SKU": "A",
+                           "inbound": 0.0, "inventory_start": 5.0})
+        iv.loc[35, "inventory_start"] = 0.0                      # stockout, no delivery
+        iv.loc[36, ["inventory_start", "inbound"]] = [0.0, 3.0]   # empty at start but restocked
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "inv.tsv")
+            iv.to_csv(path, sep="\t", index=False)
+            forecast.STOCKOUT_IDX = forecast.load_stockout_index(path, 1)
+        kept = set(forecast.trainable_rows(df)[forecast.DATE])
+        self.assertNotIn(days[35], kept)
+        self.assertIn(days[36], kept)
+        self.assertNotIn(days[27], kept)                         # lag_28 not filled yet
+        forecast.STOCKOUT_IDX = None
+        self.assertIn(days[35], set(forecast.trainable_rows(df)[forecast.DATE]))
+
+
 if __name__ == "__main__":
     unittest.main()

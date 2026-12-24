@@ -49,6 +49,11 @@ DATE = "ship_day"
 PRODUCT_ID_OUTPUT_NAME = "ASIN"
 
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Set by --train-min-stock: SKU x site x day rows left out of training (stockout days).
+STOCKOUT_IDX: pd.MultiIndex | None = None
+
+
 def display_column_name(column: str) -> str:
     return PRODUCT_ID_OUTPUT_NAME if column == "ASIN" else column
 
@@ -399,6 +404,36 @@ def croston_tsb(series: np.ndarray, alpha=0.1, beta=0.1) -> float:
 # --------------------------------------------------------------------------- #
 # 4-5. Train + backtest
 # --------------------------------------------------------------------------- #
+def trainable_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Rows usable as training labels: every lag feature filled, minus stockout days."""
+    keep = df[f"lag_{max(LAGS)}"].notna()
+    if STOCKOUT_IDX is not None:
+        out = pd.MultiIndex.from_frame(df[KEY + [DATE]].astype({c: "string" for c in KEY})
+                                       ).isin(STOCKOUT_IDX)
+        dropped = int((keep & out).sum())
+        keep &= ~out
+        print(f"[train-stock] dropped {dropped:,} stockout rows, training on {int(keep.sum()):,}")
+    return df[keep]
+
+
+def load_stockout_index(path: str, min_stock: float) -> pd.MultiIndex:
+    """(ASIN, postal_code, ship_day) rows whose available stock that day is below min_stock.
+
+    Available stock = inventory_start + inbound from inventory.tsv. Only valid when the
+    postal_code column holds the site code (SKU x site series), as baseline.py does.
+    """
+    iv = pd.read_csv(path, sep="\t", dtype={"SKU": "string", "site_code": "string"},
+                     usecols=["date", "site_code", "SKU", "inbound", "inventory_start"])
+    low = iv[(iv["inventory_start"] + iv["inbound"]) < min_stock]
+    idx = pd.MultiIndex.from_arrays(
+        [low["SKU"].str.strip(), low["site_code"].str.strip(),
+         pd.to_datetime(low["date"]).dt.normalize()],
+        names=KEY + [DATE])
+    print(f"[train-stock] {len(idx):,} of {len(iv):,} SKU x site x days have stock < {min_stock:g} "
+          f"(from {path}); they are left out of training only")
+    return idx
+
+
 def lgb_params() -> dict:
     return dict(
         objective="tweedie",          # handles non-negative, zero-inflated counts
@@ -698,7 +733,7 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0,
         raise SystemExit(f"No data after train_end={train_end.date()} to backtest.")
     test_start, test_end = test[DATE].min(), test[DATE].max()
 
-    train = df[df[DATE] <= train_end].dropna(subset=[f"lag_{max(LAGS)}"])
+    train = trainable_rows(df[df[DATE] <= train_end])
     val_cut = train_end - pd.Timedelta(days=28)
     tr, val = train[train[DATE] <= val_cut], train[train[DATE] > val_cut]
 
@@ -845,7 +880,7 @@ def backtest_period(df, feats, train_end, out_path, refresh_days=0,
 def backtest_trailing(df, feats, backtest_days):
     """One-step-ahead holdout over the last `backtest_days` (uses actual lags)."""
     cutoff = df[DATE].max() - pd.Timedelta(days=backtest_days)
-    train = df[df[DATE] <= cutoff].dropna(subset=[f"lag_{max(LAGS)}"])
+    train = trainable_rows(df[df[DATE] <= cutoff])
     test = df[df[DATE] > cutoff]
     val_cut = cutoff - pd.Timedelta(days=backtest_days)
     tr, val = train[train[DATE] <= val_cut], train[train[DATE] > val_cut]
@@ -906,7 +941,7 @@ def forecast_future(df, feats, horizon, best_iter, out_path,
 
     receipts_calendar (optional): planned deliveries from planned_receipts_calendar().
     """
-    train_full = df.dropna(subset=[f"lag_{max(LAGS)}"])
+    train_full = trainable_rows(df)
     model = train_lgb(train_full, feats, valid_df=None,
                       num_boost_round=max(best_iter, 200))
     last_day = df[DATE].max()
@@ -965,6 +1000,11 @@ def main():
                     help="Forecast horizon in days")
     ap.add_argument("--backtest-days", type=int, default=DEFAULT_BACKTEST_DAYS,
                     help="Holdout window length for backtest")
+    ap.add_argument("--train-min-stock", type=float, default=None,
+                    help="Leave SKU x site x days with available stock (inventory_start + inbound) "
+                         "below this out of TRAINING (e.g. 1). Features and scoring use every day.")
+    ap.add_argument("--train-stock-file", default=os.path.join(HERE, "data", "client", "inventory.tsv"),
+                    help="Daily stock per site x SKU for --train-min-stock")
     ap.add_argument("--as-of", default=None,
                     help="Exclude shipment rows after this date and include zero-shipment "
                          "days through it (YYYY-MM-DD)")
@@ -1076,6 +1116,9 @@ def main():
                   + ("" if units else " - WARNING: no planned deliveries, so the forecast "
                                       "assumes none arrive"))
 
+    global STOCKOUT_IDX
+    if args.train_min_stock is not None:
+        STOCKOUT_IDX = load_stockout_index(args.train_stock_file, args.train_min_stock)
     feat_df = add_features(dense, holiday_calendar=holiday_calendar)
     # Preserve metadata that pandas drops across operations.
     feat_df.attrs["origin"] = dense.attrs.get("origin", dense[DATE].min())
