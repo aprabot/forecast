@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
 
 import pandas as pd
@@ -141,6 +142,16 @@ class TrainMinStockTests(unittest.TestCase):
         self.assertNotIn(days[27], kept)                         # lag_28 not filled yet
         forecast.STOCKOUT_IDX = None
         self.assertIn(days[35], set(forecast.trainable_rows(df)[forecast.DATE]))
+
+
+class FeatureCacheTests(unittest.TestCase):
+    def test_cache_key_follows_options_and_ignores_output_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = dict(input=HOLIDAYS, refresh_days=28, outdir="a", feature_cache_dir=d)
+            path = forecast.feature_cache_path(Namespace(**base))
+            self.assertEqual(path, forecast.feature_cache_path(Namespace(**{**base, "outdir": "b"})))
+            self.assertNotEqual(path, forecast.feature_cache_path(Namespace(**{**base, "input": "x"})))
+            self.assertTrue(path.startswith(d))
 
 
 if __name__ == "__main__":
