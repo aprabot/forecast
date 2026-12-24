@@ -23,6 +23,34 @@ Run the tests:
 uv run python -m unittest
 ```
 
+## Client model
+
+`baseline.py` runs the client model (SKU x site LightGBM): what will ship in the next 4 weeks,
+given stock. It reads `with_price.tsv`, `receipts.tsv` and `inventory.tsv` from `data/client/`.
+
+```bash
+uv run python baseline.py backtest --train-end 2026-07-25 2026-08-25
+uv run python baseline.py forecast --as-of 2026-11-26
+```
+
+**Future deliveries are not known by default**: the model uses the stock on hand and past
+deliveries, and assumes nothing else arrives. To include purchase orders, pass a TSV with the
+columns `receipt_date` (expected arrival), `site_code`, `SKU` and `units_received`:
+
+```bash
+uv run python baseline.py forecast --as-of 2026-11-26 --planned-deliveries orders.tsv
+```
+
+If an order has no arrival date yet, leave `receipt_date` empty, add an `order_date` column and give
+the average lead time, for example `--lead-time-days 14`: the order is then expected 14 days after
+its order date. Use a longer lead time to see a late case.
+
+`backtest --deliveries known` shows the model the deliveries that really arrived. That is the best
+case, not the accuracy to expect live.
+
+Results go to `forecast_runs/client/`. Backtests are scored with `score_matrix.py`
+(WAPE for total, site and SKU by day, week and month).
+
 ## Data rules
 
 - Input: one TSV row per shipment with `ship_day` (YYYY-MM-DD), `SKU` (or `asin`), `postal_code`
