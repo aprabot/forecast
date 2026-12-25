@@ -9,6 +9,7 @@ import pandas as pd
 
 import demand
 import pipeline
+import weather
 
 DAYS = pd.date_range("2026-01-01", periods=120)
 CUTOFF = DAYS[-1]
@@ -80,27 +81,55 @@ class PipelineTests(unittest.TestCase):
                 pipeline.join_forecasts(self.part(*client), self.part(*later), CUTOFF, 84)
 
     def test_both_models_run_end_to_end(self):
+        self.assertEqual(self.run_both_models(str(CUTOFF.date())), [])
+
+    def test_weather_box_ticked_on_the_website(self):
+        """Ticked, the website adds --weather FILE; the demand flags are tested in test_weather."""
+        used = self.run_both_models(f"{CUTOFF.date()}_weather", website=True)
+        self.assertEqual(sorted(used), sorted(weather.FLAGS))
+
+    def test_weather_box_not_ticked_on_the_website(self):
+        self.assertEqual(self.run_both_models(str(CUTOFF.date()), website=True, ticked=False), [])
+
+    def run_both_models(self, folder, website=False, ticked=True):
+        """Run pipeline.py on made-up data; returns the weather flags the client model used."""
         with tempfile.TemporaryDirectory() as d:
             path = {name: os.path.join(d, name + ".tsv")
                     for name in ("sales", "receipts", "inventory", "sku_site")}
             data = sales(skus=4).rename(columns={"postal_code": "Site_Code"})
-            data.assign(postal_code="560001").to_csv(path["sales"], sep="\t", index=False)
+            upload = data.assign(postal_code="560001")
+            if website:         # headers and dates as the website writes an Excel upload
+                upload = upload.rename(columns={"SKU": "asin", "Site_Code": "site_code"})
+                upload["ship_day"] = upload["ship_day"].dt.strftime("%Y-%m-%d 00:00:00")
+            upload.to_csv(path["sales"], sep="\t", index=False)
             stock = data.rename(columns={"ship_day": "date", "Site_Code": "site_code"})
             stock.assign(inventory_start=50, inbound=0).to_csv(path["inventory"], sep="\t",
                                                                index=False)
             pd.DataFrame({"receipt_date": ["2026-01-05"], "site_code": ["S1"], "SKU": ["SKU-00"],
                           "units_received": [100]}).to_csv(path["receipts"], sep="\t", index=False)
+            box = ()
+            if website and ticked:
+                days = pd.date_range("2025-01-01", CUTOFF)
+                path["weather"] = os.path.join(d, "weather.tsv")
+                pd.DataFrame({"postal_code": "560001", "precip_mm": 0.0, "is_hot": 0,
+                              "ship_day": days.strftime("%Y-%m-%d 00:00:00"),
+                              "temp_mean": np.arange(len(days)) % 40}
+                             ).to_csv(path["weather"], sep="\t", index=False)
+                box = ("--weather", path["weather"])
             subprocess.run([sys.executable, pipeline.__file__, "--as-of", str(CUTOFF.date()),
                             "--horizon", "30", "--sales", path["sales"],
                             "--receipts-file", path["receipts"],
                             "--inventory-file", path["inventory"],
-                            "--sku-site-file", path["sku_site"], "--outdir", d],
+                            "--sku-site-file", path["sku_site"], "--outdir", d, *box],
                            check=True, capture_output=True, text=True)
-            table = pd.read_csv(os.path.join(d, str(CUTOFF.date()), "forecast.tsv"), sep="\t")
+            weights = pd.read_csv(os.path.join(d, folder, "client", f"forecast_{folder}",
+                                               "model_weights.tsv"), sep="\t")
+            table = pd.read_csv(os.path.join(d, folder, "forecast.tsv"), sep="\t")
         self.assertEqual(table.groupby("model")["ship_day"].nunique().to_dict(),
                          {"client": 28, "demand": 2})
         self.assertEqual(len(table), 8 * 30)
         self.assertTrue(table["forecast_units"].between(0, 20).all())
+        return [name for name in weights.iloc[:, 0] if name in weather.FLAGS]
 
 
 if __name__ == "__main__":

@@ -30,6 +30,10 @@ Future deliveries
   period: the best case, with perfectly known orders. Do not quote it as live accuracy.
   The trained model is the same in every case; only the forecast inputs differ.
 
+Weather
+  --weather FILE adds temperature and rain flags as inputs (weather.py). Off by default.
+  forecast --temperature high --rain yes forecasts a scenario; see weather.py.
+
 Price columns are never used: they exist only on days with a sale, so they leak the target.
 
 Usage
@@ -45,6 +49,9 @@ import sys
 
 import pandas as pd
 
+import weather
+from forecast import read_sales
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
 DATA = os.path.join(HERE, "data", "client")
@@ -58,10 +65,10 @@ def build_input(sales, out):
     if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(sales):
         print(f"[baseline] {out} is up to date")
         return
-    d = pd.read_csv(sales, sep="\t", dtype={"SKU": str, "Site_Code": str},
-                    usecols=["ship_day", "SKU", "Site_Code", "shipped_units"])
-    d["SKU"] = d["SKU"].str.strip()
-    d["Site_Code"] = d["Site_Code"].str.strip()
+    try:
+        d = read_sales(sales)
+    except ValueError as err:
+        sys.exit(f"[baseline] {err}")
     g = d.groupby(["ship_day", "SKU", "Site_Code"], as_index=False)["shipped_units"].sum()
     g.insert(2, "postal_code", g["Site_Code"])
     g.to_csv(out, sep="\t", index=False)
@@ -203,6 +210,18 @@ def forecast_args(deliveries_file, inventory_file, known=False):
             "--train-stock-file", inventory_file]
 
 
+def weather_args(args, cutoff, out, horizon=None):
+    """Write the weather flags next to the run's log; forecast.py arguments to use them."""
+    try:
+        flags = weather.load_flags(args, cutoff, horizon)
+    except ValueError as err:
+        sys.exit(f"[baseline] {err}")
+    if flags is None:
+        return []
+    flags.to_csv(out + "_flags.tsv", sep="\t", index=False)
+    return ["--weather-flags", out + "_flags.tsv"]
+
+
 def run(cmd, log):
     print(f"[baseline] {' '.join(cmd)}\n           log: {log}")
     with open(log, "w", encoding="utf-8") as fh:
@@ -233,6 +252,7 @@ def main():
     ap.add_argument("--arrival", choices=["expected", "early", "late"], default="expected",
                     help="forecast: move arrivals estimated from the delivery gap one standard "
                          "deviation earlier or later")
+    weather.add_arguments(ap)
     ap.add_argument("--sales", default=os.path.join(DATA, "with_price.tsv"))
     ap.add_argument("--receipts-file", default=os.path.join(DATA, "receipts.tsv"))
     ap.add_argument("--inventory-file", default=os.path.join(DATA, "inventory.tsv"),
@@ -253,6 +273,7 @@ def main():
             ap.error("--lead-time-days needs --planned-deliveries")
         if not 0 <= args.lead_time_days < float("inf"):
             ap.error("--lead-time-days must be 0 or more")
+    weather.check_arguments(ap, args, backtest=args.mode == "backtest")
     if args.mode == "forecast" and not args.as_of:
         ap.error("forecast needs --as-of")
 
@@ -265,9 +286,11 @@ def main():
                                       known=args.deliveries == "known")
         runs = []
         for te in args.train_end:
-            name = f"backtest_{te}" + ("_known" if args.deliveries == "known" else "")
+            name = (f"backtest_{te}" + ("_known" if args.deliveries == "known" else "")
+                    + weather.run_suffix(args))
             out = os.path.join(args.outdir, name)
-            run(common + ["--train-end", te, "--refresh-days", str(args.refresh_days),
+            run(common + weather_args(args, te, out)
+                + ["--train-end", te, "--refresh-days", str(args.refresh_days),
                           "--outdir", out], out + ".log")
             runs += ["--run", f"train up to {te}, deliveries {args.deliveries}="
                               f"{os.path.join(out, 'backtest.tsv')}"]
@@ -294,8 +317,9 @@ def main():
             merge_deliveries(args.receipts_file, plan, args.as_of, deliveries)
     if not known:
         print("[baseline] no future deliveries assumed")
-    out = os.path.join(args.outdir, name)
+    out = os.path.join(args.outdir, name + weather.run_suffix(args))
     run(base + forecast_args(deliveries, args.inventory_file, known)
+        + weather_args(args, args.as_of, out, args.horizon)
         + ["--as-of", args.as_of, "--horizon", str(args.horizon), "--outdir", out], out + ".log")
     print(f"[baseline] forecast written under {out}")
 

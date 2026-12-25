@@ -80,6 +80,35 @@ uv run python pipeline.py --as-of 2026-11-26 --planned-deliveries orders.tsv
 The result is `forecast_runs/pipeline/<as-of>/forecast.tsv`. The two models answer different
 questions, so the total can jump on day 29.
 
+## Weather
+
+`--weather FILE` adds weather to `baseline.py`, `demand.py` and `pipeline.py`. It is off by default,
+and without it the forecasts do not change. The file is a TSV with one row per postal code and day:
+`postal_code`, `ship_day`, `temp_mean` (Celsius) and `precip_mm`. Each site and day gets four flags:
+
+- `temp_high`, `temp_medium`, `temp_low`: above the site's 80th percentile, in between, or below its
+  20th percentile
+- `rain`: at least 2.5 mm that day
+
+On the website this is the "Use weather signal" box of a scenario: ticked, the runner passes
+`--weather` and both models use all four flags; not ticked, it leaves the option out. Sales and weather
+files are accepted as the website writes them (lower-case headers, `asin` for the SKU).
+
+Forecast days use the file as far as it goes: add the real weather when the sales data is older than
+today, or a weather forecast. Later days use the same date last year, so the file must reach back a
+year before them. To compare scenarios, set the weather of all forecast days yourself:
+
+```bash
+uv run python pipeline.py --as-of 2026-11-26 --weather data/client/weather.tsv
+uv run python pipeline.py --as-of 2026-11-26 --weather data/client/weather.tsv --temperature high --rain yes
+```
+
+Every combination is saved in its own folder. Treat scenarios as rough
+estimates: a year of sales has one cold season, and small corrections of recent weather can move a
+forecast a lot. Download the last months again before a run, because weather services correct them.
+A backtest uses the real weather of the test period. That is the best case, not the accuracy to
+expect live.
+
 ## Data rules
 
 - Input: one TSV row per shipment with `ship_day` (YYYY-MM-DD), `SKU` (or `asin`), `postal_code`

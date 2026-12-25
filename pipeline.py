@@ -10,7 +10,8 @@ Usage
   python pipeline.py --as-of 2026-11-26 [--horizon 84] [--planned-deliveries orders.tsv]
 Writes forecast_runs/pipeline/<as-of>/forecast.tsv: SKU, postal_code (site code), ship_day,
 forecast_units, model. The --planned-deliveries, --lead-time-days and --arrival options are those
-of baseline.py and only change the client part.
+of baseline.py and only change the client part. --weather, --temperature and --rain (weather.py)
+apply to both models; the output folder then gets a suffix, so scenarios can be compared.
 """
 import argparse
 import os
@@ -21,6 +22,7 @@ import pandas as pd
 
 import baseline
 import demand
+import weather
 
 CLIENT_DAYS = 28
 COLUMNS = demand.KEYS + ["ship_day", "forecast_units", "model"]
@@ -47,21 +49,26 @@ def main():
     ap.add_argument("--planned-deliveries")
     ap.add_argument("--lead-time-days")
     ap.add_argument("--arrival", choices=["expected", "early", "late"], default="expected")
+    weather.add_arguments(ap)
     ap.add_argument("--sales", default=os.path.join(baseline.DATA, "with_price.tsv"))
     ap.add_argument("--receipts-file", default=os.path.join(baseline.DATA, "receipts.tsv"))
     ap.add_argument("--inventory-file", default=os.path.join(baseline.DATA, "inventory.tsv"))
     ap.add_argument("--sku-site-file", default=os.path.join(baseline.DATA, "sku_site_day.tsv"))
     ap.add_argument("--outdir", default=os.path.join(baseline.HERE, "forecast_runs", "pipeline"))
     args = ap.parse_args()
+    weather.check_arguments(ap, args)
     if args.horizon <= CLIENT_DAYS:
         ap.error(f"--horizon must be more than {CLIENT_DAYS}; use baseline.py for the client "
                  "model alone")
 
     as_of = pd.Timestamp(args.as_of).normalize()
-    out = os.path.abspath(os.path.join(args.outdir, args.as_of))
+    suffix = weather.run_suffix(args)
+    out = os.path.abspath(os.path.join(args.outdir, args.as_of + suffix))
     os.makedirs(out, exist_ok=True)
     files = ["--sales", args.sales, "--sku-site-file", args.sku_site_file]
     start = ["forecast", "--as-of", args.as_of]
+    if args.weather:
+        start += ["--weather", args.weather, "--temperature", args.temperature, "--rain", args.rain]
     client = [*start, *files, "--outdir", os.path.join(out, "client"),
               "--horizon", str(CLIENT_DAYS), "--receipts-file", args.receipts_file,
               "--inventory-file", args.inventory_file, "--arrival", args.arrival]
@@ -80,7 +87,8 @@ def main():
 
     parts = [pd.read_csv(os.path.join(out, folder, run, "forecast_output.tsv"), sep="\t",
                          dtype={key: str for key in demand.KEYS}, parse_dates=["ship_day"])
-             for folder, run in (("client", name), ("demand", f"forecast_{args.as_of}"))]
+             for folder, run in (("client", name + suffix),
+                                 ("demand", f"forecast_{args.as_of}{suffix}"))]
     table = join_forecasts(*parts, as_of, args.horizon)
     path = os.path.join(out, "forecast.tsv")
     table.to_csv(path, sep="\t", index=False)
