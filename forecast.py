@@ -54,11 +54,13 @@ PRODUCT_ID_OUTPUT_NAME = "ASIN"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Set by --train-min-stock: SKU x site x day rows left out of training (stockout days).
 STOCKOUT_IDX: pd.MultiIndex | None = None
+# Set by --weather-flags: one column per flag, indexed by postal_code x ship_day.
+WEATHER: pd.DataFrame | None = None
 FEATURE_CACHE_DIR = os.path.join(HERE, "forecast_runs", "feature_cache")
 # Arguments that only affect what is done with the features, not the features themselves.
 _CACHE_IGNORE_ARGS = {"outdir", "backtest_out", "refresh_days", "best_iter", "explain",
                       "no_feature_cache", "feature_cache_dir",
-                      "train_min_stock", "train_stock_file"}
+                      "train_min_stock", "train_stock_file", "weather_flags"}
 
 
 def feature_cache_path(args) -> str:
@@ -140,12 +142,13 @@ REC_MODE = "known"
 # 1. Load & aggregate
 # --------------------------------------------------------------------------- #
 def parse_ship_days(raw: pd.Series, source: str) -> pd.Series:
-    """Parse ship_day strictly as ISO YYYY-MM-DD.
+    """Parse ship_day strictly as ISO YYYY-MM-DD. A time of 00:00:00, which the website adds to
+    dates from Excel uploads, is allowed.
 
     Fails loudly instead of silently dropping rows: the client's source Excel
     once had DD-MM-YYYY text partly auto-converted by Excel into swapped
     month/day dates, so any non-ISO value means the TSV export went wrong."""
-    text = raw.astype("string").str.strip()
+    text = raw.astype("string").str.strip().str.replace(" 00:00:00", "", regex=False)
     parsed = pd.to_datetime(text, format="%Y-%m-%d", errors="coerce")
     bad = parsed.isna()
     if bad.any():
@@ -153,6 +156,29 @@ def parse_ship_days(raw: pd.Series, source: str) -> pd.Series:
         raise ValueError(f"{source}: {int(bad.sum()):,} ship_day value(s) are not "
                          f"YYYY-MM-DD, e.g. {examples}. Re-export the data with ISO dates.")
     return parsed.dt.normalize()
+
+
+def read_sales(path: str) -> pd.DataFrame:
+    """Shipments with ship_day, SKU, Site_Code, postal_code and shipped_units.
+
+    The website writes uploaded files with lower-case headers and the product as asin, so headers
+    are matched in any case and sku, sku_id and asin all mean SKU.
+    """
+    names = {"ship_day": "ship_day", "sku": "SKU", "sku_id": "SKU", "asin": "SKU",
+             "site_code": "Site_Code", "postal_code": "postal_code",
+             "shipped_units": "shipped_units"}
+    header = pd.read_csv(path, sep="\t", nrows=0).columns
+    columns = {c: names[c.strip().lower()] for c in header if c.strip().lower() in names}
+    missing = sorted(set(names.values()) - set(columns.values()))
+    if missing or len(set(columns.values())) < len(columns):
+        raise ValueError(f"{path}: " + (f"missing columns {missing}" if missing else
+                                        f"repeated columns in {list(columns)}"))
+    text = {c: str for c, name in columns.items() if name != "shipped_units"}
+    sales = pd.read_csv(path, sep="\t", dtype=text, usecols=list(columns)).rename(columns=columns)
+    sales["ship_day"] = parse_ship_days(sales["ship_day"], path)
+    for name in ("SKU", "Site_Code", "postal_code"):
+        sales[name] = sales[name].str.strip()
+    return sales
 
 
 def load_and_aggregate(input_path: str) -> pd.DataFrame:
@@ -378,6 +404,26 @@ def add_features(dense: pd.DataFrame, holiday_calendar: pd.DataFrame) -> pd.Data
     return df
 
 
+def load_weather_flags(path: str) -> pd.DataFrame:
+    """Flags written by weather.py: postal_code, ship_day and one column per flag."""
+    flags = pd.read_csv(path, sep="\t", dtype={"postal_code": str})
+    flags["ship_day"] = parse_ship_days(flags["ship_day"], path)
+    return flags.set_index(["postal_code", "ship_day"], verify_integrity=True)
+
+
+def add_weather(frame: pd.DataFrame) -> None:
+    """Add the flags of each row's own site and day to frame, in place."""
+    index = pd.MultiIndex.from_arrays([frame["postal_code"].astype(str), frame[DATE]])
+    values = WEATHER.reindex(index)
+    missing = values.isna().any(axis=1)
+    if missing.any():
+        site, day = missing.idxmax()
+        raise ValueError(f"no weather flags for {int(missing.sum())} row(s), "
+                         f"such as {site} on {day.date()}")
+    for flag in WEATHER.columns:
+        frame[flag] = values[flag].to_numpy(dtype="int8")
+
+
 def feature_columns(df: pd.DataFrame) -> list[str]:
     return (
         [f"lag_{l}" for l in LAGS]
@@ -393,6 +439,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
         + ["burstiness"]
         + ["ASIN", "postal_code"]
         + (REC_FEATS if USE_REC else [])
+        + (list(WEATHER.columns) if WEATHER is not None else [])
     )
 
 
@@ -679,6 +726,8 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
                     if pc in block.columns:
                         block[c] = block[pc].combine_first(block[c])
                         block = block.drop(columns=[pc])
+        if WEATHER is not None:
+            add_weather(block)
         buf = pd.concat([buf, block], ignore_index=True)
         buf.attrs["origin"] = origin
 
@@ -1099,6 +1148,9 @@ def main():
     ap.add_argument("--receipts-mode", choices=["known", "past"], default="known",
                     help="known: test-period receipts are a known calendar (planned "
                          "inbound); past: no receipts assumed after each origin")
+    ap.add_argument("--weather-flags", default=None,
+                    help="TSV of weather flags per postal_code and ship_day, covering the history "
+                         "and every forecast day (written by baseline.py --weather)")
     ap.add_argument("--min-rounds", type=int, default=0,
                     help="If early stopping keeps fewer boosting rounds, retrain with this many")
     args = ap.parse_args()
@@ -1181,6 +1233,10 @@ def main():
             feat_df = reduce_mem_usage(feat_df, exclude=[TARGET, "ship_cum"])
         if cache_path:
             save_feature_cache(feat_df, cache_path)
+    global WEATHER
+    if args.weather_flags:              # after the cache: other weather, same cached features
+        WEATHER = load_weather_flags(args.weather_flags)
+        add_weather(feat_df)
     feats = feature_columns(feat_df)
     print(f"[features] {len(feats)} features: "
           f"{[display_column_name(feature) for feature in feats]}")
