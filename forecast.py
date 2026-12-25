@@ -85,6 +85,18 @@ def feature_cache_path(args) -> str:
     return os.path.join(args.feature_cache_dir, f"features_{h.hexdigest()[:16]}.pkl")
 
 
+def save_feature_cache(frame: pd.DataFrame, path: str) -> None:
+    """Save the feature frame. The cache only saves time, so a read-only or full disk is not an error."""
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        frame.to_pickle(tmp)
+        os.replace(tmp, path)
+        print(f"[cache] saved features to {path}")
+    except OSError as err:
+        print(f"[cache] features not saved: {err}")
+
+
 def display_column_name(column: str) -> str:
     return PRODUCT_ID_OUTPUT_NAME if column == "ASIN" else column
 
@@ -1168,11 +1180,7 @@ def main():
             # Columns the recursive forecast writes back into stay float64 (exact feedback).
             feat_df = reduce_mem_usage(feat_df, exclude=[TARGET, "ship_cum"])
         if cache_path:
-            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-            tmp = cache_path + ".tmp"
-            feat_df.to_pickle(tmp)
-            os.replace(tmp, cache_path)
-            print(f"[cache] saved features to {cache_path}")
+            save_feature_cache(feat_df, cache_path)
     feats = feature_columns(feat_df)
     print(f"[features] {len(feats)} features: "
           f"{[display_column_name(feature) for feature in feats]}")
