@@ -21,8 +21,11 @@ Future deliveries
   assumes nothing else arrives. Rows of receipts.tsv after --as-of are ignored.
   forecast --planned-deliveries FILE adds purchase orders. Same columns as receipts.tsv:
   receipt_date (expected arrival, YYYY-MM-DD), site_code, SKU, units_received.
-  An order without a receipt_date needs an order_date: it is expected --lead-time-days (the
-  average time from order to arrival) later. Run again with a longer lead time for a late case.
+  An order without a receipt_date gets an estimated one. The lead time is the average gap between
+  the vendor's deliveries in the 3 months up to --as-of, from receipts.tsv: a stand-in until real
+  lead times are available. The order is expected that long after its order_date or, without one,
+  after the vendor's previous delivery. --arrival early / late moves it by one standard deviation
+  of the gaps. --lead-time-days uses a given lead time instead, and needs an order_date.
   backtest --deliveries known shows the model the deliveries that really arrived in the test
   period: the best case, with perfectly known orders. Do not quote it as live accuracy.
   The trained model is the same in every case; only the forecast inputs differ.
@@ -46,6 +49,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
 DATA = os.path.join(HERE, "data", "client")
 DELIVERY_COLS = ["receipt_date", "site_code", "SKU", "units_received"]
+GAP_MONTHS = 3        # history used for the gap between deliveries
+SAME_DELIVERY = 3     # receipts at most this many days apart are one delivery
 
 
 def build_input(sales, out):
@@ -64,16 +69,57 @@ def build_input(sales, out):
           f"{g.groupby(['SKU', 'postal_code']).ngroups:,} series -> {out}")
 
 
-def load_planned_deliveries(path, as_of, horizon, sku_site, lead_time_days=None):
+def delivery_gaps(receipts_file, as_of):
+    """Average gap between deliveries per site, from the last GAP_MONTHS up to as_of.
+
+    Returns a frame indexed by site_code: previous (start of the last delivery), lead_days and
+    sd_days. Deliveries are counted per vendor (the vendor that last delivered to the site), or
+    per site without a vendor_code column. A vendor with fewer than two deliveries in the period
+    gets the average over all vendors. Raises ValueError when no gap can be measured.
+    """
+    r = pd.read_csv(receipts_file, sep="\t", dtype=str)
+    r["day"] = pd.to_datetime(r["receipt_date"])
+    as_of = pd.Timestamp(as_of).normalize()
+    r = r[r["day"] <= as_of].sort_values("day")
+    r["site_code"] = r["site_code"].str.strip()
+    r["vendor"] = r["vendor_code"].str.strip() if "vendor_code" in r.columns else r["site_code"]
+    since = as_of - pd.DateOffset(months=GAP_MONTHS)
+    previous, gaps = {}, {}
+    for vendor, days in r.groupby("vendor")["day"]:
+        days = days.drop_duplicates()
+        recent = days[days > since]
+        starts = recent[~(recent.diff().dt.days <= SAME_DELIVERY)]
+        previous[vendor] = starts.iloc[-1] if len(starts) else days.iloc[-1]
+        gaps[vendor] = starts.diff().dt.days.dropna()
+    pooled = pd.concat(gaps.values()) if gaps else pd.Series(dtype=float)
+    if pooled.empty:
+        raise ValueError(f"{receipts_file}: no vendor has two deliveries in the {GAP_MONTHS} "
+                         f"months up to {as_of.date()}; give --lead-time-days instead")
+    rows = {}
+    for site, vendor in r.groupby("site_code")["vendor"].last().items():
+        g = gaps[vendor] if len(gaps[vendor]) else pooled
+        rows[site] = {"previous": previous[vendor], "lead_days": g.mean(),
+                      "sd_days": g.std() if len(g) > 1 else 0.0}
+        print(f"[baseline] {site}: deliveries every {g.mean():.1f} days on average "
+              f"(standard deviation {rows[site]['sd_days']:.1f}, {len(g)} gap(s)"
+              f"{'' if len(gaps[vendor]) else ' of all vendors'}), "
+              f"previous delivery {previous[vendor].date()}")
+    return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def load_planned_deliveries(path, as_of, horizon, sku_site, lead_time_days=None, gaps=None):
     """Purchase orders that arrive in the forecast period, checked against the known series.
 
     sku_site is the SKU x site input written by build_input. Raises ValueError on bad rows.
-    Orders without a receipt_date are expected lead_time_days after their order_date.
+    Orders without a receipt_date are expected lead_time_days after their order_date. Without
+    lead_time_days, gaps() gives the delivery_gaps frame (called only when needed): the lead time
+    is the site's average gap, and an order without an order_date counts from the previous
+    delivery, but never arrives before the day after as_of.
     Orders the forecast cannot use (arriving after the horizon, estimated to have arrived
     already, or for a SKU x site pair with no sales up to as_of) are left out with a warning.
     """
     plan = pd.read_csv(path, sep="\t", dtype=str)
-    if "order_date" in plan.columns and "receipt_date" not in plan.columns:
+    if "receipt_date" not in plan.columns:
         plan["receipt_date"] = pd.NA
     missing = [c for c in DELIVERY_COLS if c not in plan.columns]
     if missing:
@@ -84,11 +130,22 @@ def load_planned_deliveries(path, as_of, horizon, sku_site, lead_time_days=None)
     as_of = pd.Timestamp(as_of).normalize()
     day = pd.to_datetime(plan["receipt_date"], format="%Y-%m-%d", errors="coerce")
     ordered = pd.to_datetime(plan["order_date"], format="%Y-%m-%d", errors="coerce")
-    estimated = plan["receipt_date"].fillna("").eq("") & ordered.notna()
-    if estimated.any():
-        if lead_time_days is None:
-            raise ValueError(f"{path}: {int(estimated.sum())} order(s) have no receipt_date; "
-                             "give --lead-time-days to estimate it from order_date")
+    blank = plan["receipt_date"].fillna("").eq("")
+    estimated = blank & ordered.notna()
+    if blank.any() and lead_time_days is None:
+        gaps = gaps()
+        undated = blank & plan["order_date"].fillna("").eq("")
+        lead = pd.to_timedelta(plan["site_code"].map(gaps["lead_days"]).round(), unit="D")
+        expected = plan["site_code"].map(gaps["previous"]) + lead
+        overdue_orders = undated & (expected <= as_of)
+        if overdue_orders.any():
+            print(f"[baseline] WARNING: {int(overdue_orders.sum())} order(s) were expected by "
+                  f"{as_of.date()}; they are assumed to arrive the next day")
+        expected = expected.where(~overdue_orders, as_of + pd.Timedelta(days=1))
+        day = day.where(~undated, expected).where(~estimated, ordered + lead)
+        plan["receipt_date"] = day.dt.strftime("%Y-%m-%d").where(undated | estimated,
+                                                                 plan["receipt_date"])
+    elif estimated.any():
         day = day.where(~estimated, ordered + pd.Timedelta(days=round(lead_time_days)))
         plan["receipt_date"] = day.dt.strftime("%Y-%m-%d").where(estimated, plan["receipt_date"])
     overdue = estimated & (day <= as_of)
@@ -170,8 +227,12 @@ def main():
                     help="forecast: TSV of purchase orders (receipt_date, site_code, SKU, "
                          "units_received). Without it no future deliveries are assumed")
     ap.add_argument("--lead-time-days", type=float, default=None,
-                    help="forecast: average days from order to arrival, for planned deliveries "
-                         "that have an order_date but no receipt_date")
+                    help="forecast: days from order to arrival, for planned deliveries that have "
+                         "an order_date but no receipt_date. Default: the average gap between the "
+                         "vendor's deliveries in the last 3 months")
+    ap.add_argument("--arrival", choices=["expected", "early", "late"], default="expected",
+                    help="forecast: move arrivals estimated from the delivery gap one standard "
+                         "deviation earlier or later")
     ap.add_argument("--sales", default=os.path.join(DATA, "with_price.tsv"))
     ap.add_argument("--receipts-file", default=os.path.join(DATA, "receipts.tsv"))
     ap.add_argument("--inventory-file", default=os.path.join(DATA, "inventory.tsv"),
@@ -184,6 +245,9 @@ def main():
         ap.error("--planned-deliveries is for forecast; use --deliveries known in a backtest")
     if args.mode == "forecast" and args.deliveries == "known":
         ap.error("--deliveries is for backtest; use --planned-deliveries in a forecast")
+    if args.arrival != "expected" and (not args.planned_deliveries
+                                       or args.lead_time_days is not None):
+        ap.error("--arrival needs --planned-deliveries, without --lead-time-days")
     if args.lead_time_days is not None:
         if not args.planned_deliveries:
             ap.error("--lead-time-days needs --planned-deliveries")
@@ -214,12 +278,17 @@ def main():
     name = f"forecast_{args.as_of}"
     if args.planned_deliveries:
         sku_site = pd.read_csv(args.sku_site_file, sep="\t", dtype=str)
+        def gaps():
+            g = delivery_gaps(args.receipts_file, args.as_of)
+            shift = {"early": -1, "expected": 0, "late": 1}[args.arrival]
+            return g.assign(lead_days=(g["lead_days"] + shift * g["sd_days"]).clip(lower=0))
+
         try:
             plan = load_planned_deliveries(args.planned_deliveries, args.as_of, args.horizon,
-                                           sku_site, args.lead_time_days)
+                                           sku_site, args.lead_time_days, gaps)
         except ValueError as err:
             sys.exit(f"[baseline] {err}")
-        name += "_planned"
+        name += "_planned" + ("" if args.arrival == "expected" else f"_{args.arrival}")
         if len(plan):
             deliveries, known = os.path.join(args.outdir, name + "_deliveries.tsv"), True
             merge_deliveries(args.receipts_file, plan, args.as_of, deliveries)
