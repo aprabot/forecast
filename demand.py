@@ -10,6 +10,7 @@ the cut-off; forecasts are never fed back as inputs, so errors do not build up d
   features   last 7 days, last 8 weeks, recent averages and trends, days since the last sale, age,
              SKU and site ids and their recent sales, weekday and holiday flag of the target day
              with --weather also the temperature and rain flags of the target day (weather.py)
+             with --discount also the discount known before the target day (discount.py)
 Stock, deliveries and prices are never inputs.
 
 Limits: sales are lower than demand while an item is out of stock, so items that are often out of
@@ -31,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 import baseline
+import discount
 import weather
 from forecast import load_holiday_calendar, parse_ship_days
 
@@ -103,10 +105,11 @@ def flags_by_pair(flags, matrix, calendar):
     return lambda day: {name: table[day][column] for name, table in values.items()}
 
 
-def predict_demand(matrix, holidays, first_day, last_day, flags=None):
+def predict_demand(matrix, holidays, first_day, last_day, flags=None, discounts=None):
     """Forecast for days first_day..last_day after the last column of `matrix` (pairs x days).
 
     flags: weather flags per site and day (weather.load_flags), or None.
+    discounts: discount per pair and day (discount.load_discounts), or None.
     """
     units = matrix.to_numpy(dtype=float)
     cutoff = units.shape[1] - 1
@@ -120,8 +123,14 @@ def predict_demand(matrix, holidays, first_day, last_day, flags=None):
     weekday, holiday = calendar.dayofweek.to_numpy(), calendar.isin(holidays).astype(int)
     weather_on = flags_by_pair(flags, matrix, calendar)
 
+    if discounts is not None:
+        discounts = discounts.reindex(index=matrix.index, columns=calendar).to_numpy()
+        if np.isnan(discounts).any():
+            raise ValueError("no discount for some items and days")
+
     def with_day(f, day):
-        return f.assign(weekday=weekday[day], holiday=holiday[day], **weather_on(day))
+        f = f.assign(weekday=weekday[day], holiday=holiday[day], **weather_on(day))
+        return f if discounts is None else f.assign(discount=discounts[:, day])
 
     known = {o: features_at(units, o, sku, site) for o in range(MIN_HISTORY_DAYS - 1, cutoff + 1)}
     out = np.zeros((len(units), last_day - first_day + 1))
@@ -141,7 +150,9 @@ def predict_demand(matrix, holidays, first_day, last_day, flags=None):
             raise ValueError(f"no sales to learn {ahead} days ahead from")
         data = lgb.Dataset(pd.concat(x, ignore_index=True), np.concatenate(y),
                            init_score=np.concatenate(offset), categorical_feature=["SKU", "site"])
-        model = lgb.train(PARAMS, data, ROUNDS)
+        params = PARAMS if discounts is None else {
+            **PARAMS, "monotone_constraints": [int(c == "discount") for c in x[0].columns]}
+        model = lgb.train(params, data, ROUNDS)
         f, level, seen = known[cutoff]
         day = cutoff + ahead
         raw = model.predict(with_day(f, day), raw_score=True)
@@ -149,10 +160,10 @@ def predict_demand(matrix, holidays, first_day, last_day, flags=None):
     return pd.DataFrame(out, index=matrix.index, columns=calendar[cutoff + first_day:])
 
 
-def forecast_table(sales, holidays, cutoff, first_day, last_day, flags=None):
+def forecast_table(sales, holidays, cutoff, first_day, last_day, flags=None, discounts=None):
     """One row per SKU x site x day, for days first_day..last_day after the cut-off."""
     forecast = predict_demand(daily_matrix(sales, cutoff), holidays, first_day, last_day,
-                              flags)
+                              flags, discounts)
     table = forecast.rename_axis(columns="ship_day").stack().rename("forecast_units")
     return table.reset_index()[KEYS + ["ship_day", "forecast_units"]]
 
@@ -180,6 +191,7 @@ def main():
                     help="Where the aggregated SKU x site input is written")
     ap.add_argument("--holidays", default=HOLIDAYS)
     weather.add_arguments(ap)
+    discount.add_arguments(ap)
     ap.add_argument("--outdir", default=os.path.join(baseline.HERE, "forecast_runs", "demand"))
     args = ap.parse_args()
     date = args.train_end if args.mode == "backtest" else args.as_of
@@ -187,6 +199,7 @@ def main():
         ap.error("backtest needs --train-end" if args.mode == "backtest"
                  else "forecast needs --as-of")
     weather.check_arguments(ap, args, backtest=args.mode == "backtest")
+    discount.check_arguments(ap, args, backtest=args.mode == "backtest")
     if not 1 <= args.first_day <= args.horizon:
         ap.error("--first-day must be between 1 and --horizon")
 
@@ -199,12 +212,15 @@ def main():
     holidays = load_holiday_calendar(args.holidays)["ship_day"].unique()
     print(f"[demand] cut-off {date}: one model for each of days {args.first_day}-{args.horizon}")
     try:
-        flags = weather.load_flags(args, cutoff,
-                                   None if args.mode == "backtest" else args.horizon)
-        table = forecast_table(sales, holidays, cutoff, args.first_day, args.horizon, flags)
+        horizon = None if args.mode == "backtest" else args.horizon
+        flags = weather.load_flags(args, cutoff, horizon)
+        discounts = discount.load_discounts(args, cutoff, horizon)
+        table = forecast_table(sales, holidays, cutoff, args.first_day, args.horizon, flags,
+                               discounts)
     except ValueError as err:
         sys.exit(f"[demand] {err}")
-    out = os.path.join(args.outdir, f"{args.mode}_{date}{weather.run_suffix(args)}")
+    suffix = discount.run_suffix(args) + weather.run_suffix(args)
+    out = os.path.join(args.outdir, f"{args.mode}_{date}{suffix}")
     os.makedirs(out, exist_ok=True)
     if args.mode == "backtest":
         table = add_actuals(table, sales)

@@ -34,7 +34,11 @@ Weather
   --weather FILE adds temperature and rain flags as inputs (weather.py). Off by default.
   forecast --temperature high --rain yes forecasts a scenario; see weather.py.
 
-Price columns are never used: they exist only on days with a sale, so they leak the target.
+Discount
+  --discount adds the discount as an input (discount.py). Off by default.
+  forecast --discount-file FILE forecasts a scenario with other discounts per item.
+
+Prices themselves are never used: they exist only on days with a sale, so they leak the target.
 
 Usage
   python baseline.py backtest --train-end 2026-07-25 2026-08-25
@@ -49,6 +53,7 @@ import sys
 
 import pandas as pd
 
+import discount
 import weather
 from forecast import read_sales
 
@@ -222,6 +227,18 @@ def weather_args(args, cutoff, out, horizon=None):
     return ["--weather-flags", out + "_flags.tsv"]
 
 
+def discount_args(args, cutoff, out, horizon=None):
+    """Write the discount table next to the run's log; forecast.py arguments to use it."""
+    try:
+        table = discount.load_discounts(args, cutoff, horizon)
+    except ValueError as err:
+        sys.exit(f"[baseline] {err}")
+    if table is None:
+        return []
+    table.to_pickle(out + "_discount.pkl")
+    return ["--discounts", out + "_discount.pkl"]
+
+
 def run(cmd, log):
     print(f"[baseline] {' '.join(cmd)}\n           log: {log}")
     with open(log, "w", encoding="utf-8") as fh:
@@ -253,6 +270,7 @@ def main():
                     help="forecast: move arrivals estimated from the delivery gap one standard "
                          "deviation earlier or later")
     weather.add_arguments(ap)
+    discount.add_arguments(ap)
     ap.add_argument("--sales", default=os.path.join(DATA, "with_price.tsv"))
     ap.add_argument("--receipts-file", default=os.path.join(DATA, "receipts.tsv"))
     ap.add_argument("--inventory-file", default=os.path.join(DATA, "inventory.tsv"),
@@ -274,6 +292,7 @@ def main():
         if not 0 <= args.lead_time_days < float("inf"):
             ap.error("--lead-time-days must be 0 or more")
     weather.check_arguments(ap, args, backtest=args.mode == "backtest")
+    discount.check_arguments(ap, args, backtest=args.mode == "backtest")
     if args.mode == "forecast" and not args.as_of:
         ap.error("forecast needs --as-of")
 
@@ -287,9 +306,9 @@ def main():
         runs = []
         for te in args.train_end:
             name = (f"backtest_{te}" + ("_known" if args.deliveries == "known" else "")
-                    + weather.run_suffix(args))
+                    + discount.run_suffix(args) + weather.run_suffix(args))
             out = os.path.join(args.outdir, name)
-            run(common + weather_args(args, te, out)
+            run(common + weather_args(args, te, out) + discount_args(args, te, out)
                 + ["--train-end", te, "--refresh-days", str(args.refresh_days),
                           "--outdir", out], out + ".log")
             runs += ["--run", f"train up to {te}, deliveries {args.deliveries}="
@@ -317,9 +336,10 @@ def main():
             merge_deliveries(args.receipts_file, plan, args.as_of, deliveries)
     if not known:
         print("[baseline] no future deliveries assumed")
-    out = os.path.join(args.outdir, name + weather.run_suffix(args))
+    out = os.path.join(args.outdir, name + discount.run_suffix(args) + weather.run_suffix(args))
     run(base + forecast_args(deliveries, args.inventory_file, known)
         + weather_args(args, args.as_of, out, args.horizon)
+        + discount_args(args, args.as_of, out, args.horizon)
         + ["--as-of", args.as_of, "--horizon", str(args.horizon), "--outdir", out], out + ".log")
     print(f"[baseline] forecast written under {out}")
 
