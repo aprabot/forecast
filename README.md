@@ -148,6 +148,24 @@ forecast of a day by itself. Treat the size of the effect as an estimate: the di
 a sale is not known, and little changes above the discounts seen in the past. The output folder is
 named after the file, so give every scenario its own file name.
 
+## Saved models
+
+`--model-dir DIR` on `baseline.py forecast`, `demand.py forecast` and `pipeline.py` trains once and
+reuses the models for later scenarios:
+
+```bash
+uv run python pipeline.py --as-of 2026-11-26 --discount --model-dir models
+uv run python pipeline.py --as-of 2026-11-26 --discount-file plan.tsv --model-dir models
+```
+
+The first run trains and saves. The second one only forecasts, and gives the same result as training
+again. Other discounts, weather or purchase orders on the forecast days use the same models. New sales,
+another `--as-of`, turning weather or discounts on or off, or changed code train new ones. The log
+says `[models] using the saved model` or `[models] saved the model`. Train and forecast in the same
+environment: another system can round the training data differently and would then train again.
+
+The files list item codes: keep them as private as the sales data. Old models are never deleted.
+
 ## Data rules
 
 - Input: one TSV row per shipment with `ship_day` (YYYY-MM-DD), `SKU` (or `asin`), `postal_code`
