@@ -53,6 +53,33 @@ case, not the accuracy to expect live.
 Results go to `forecast_runs/client/`. Backtests are scored with `score_matrix.py`
 (WAPE for total, site and SKU by day, week and month).
 
+## Demand model
+
+`demand.py` forecasts daily sales per SKU x site up to 3 months ahead, without stock or delivery
+inputs. It trains one small LightGBM model per day ahead, on all days, and reads only
+`with_price.tsv`.
+
+```bash
+uv run python demand.py backtest --train-end 2026-08-25 --horizon 93
+uv run python demand.py forecast --as-of 2026-11-26
+```
+
+Sales are lower than demand while an item is out of stock, so items that are often out of stock can
+be forecast too low.
+
+## Both models together
+
+`pipeline.py` makes one forecast: the client model for the first 4 weeks, then the demand model up
+to 12 weeks. The `model` column says which model made each row.
+
+```bash
+uv run python pipeline.py --as-of 2026-11-26
+uv run python pipeline.py --as-of 2026-11-26 --planned-deliveries orders.tsv
+```
+
+The result is `forecast_runs/pipeline/<as-of>/forecast.tsv`. The two models answer different
+questions, so the total can jump on day 29.
+
 ## Data rules
 
 - Input: one TSV row per shipment with `ship_day` (YYYY-MM-DD), `SKU` (or `asin`), `postal_code`

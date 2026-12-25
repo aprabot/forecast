@@ -252,6 +252,15 @@ class TrainMinStockTests(unittest.TestCase):
 
 
 class FeatureCacheTests(unittest.TestCase):
+    def test_unwritable_cache_folder_is_not_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            blocked = os.path.join(d, "file")
+            Path(blocked).touch()
+            forecast.save_feature_cache(pd.DataFrame({"a": [1]}), os.path.join(blocked, "c.pkl"))
+            saved = os.path.join(d, "cache", "c.pkl")
+            forecast.save_feature_cache(pd.DataFrame({"a": [1]}), saved)
+            self.assertTrue(os.path.exists(saved))
+
     def test_cache_key_follows_options_and_ignores_output_paths(self):
         with tempfile.TemporaryDirectory() as d:
             base = dict(input=HOLIDAYS, refresh_days=28, outdir="a", feature_cache_dir=d)
