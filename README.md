@@ -109,6 +109,45 @@ forecast a lot. Download the last months again before a run, because weather ser
 A backtest uses the real weather of the test period. That is the best case, not the accuracy to
 expect live.
 
+## Discount
+
+`--discount` adds the discount to `baseline.py`, `demand.py` and `pipeline.py`. It is off by default,
+and without it the forecasts do not change. The sales file then also needs `avg_our_price` (the price
+after the discount) and `avg_discount_amt`. The input is the discount as a share of the price before
+discount. A price exists only on days with a sale, so each day gets the last discount known before it.
+Forecast days keep the last discount known at `--as-of`.
+
+To compare scenarios, pass the discount of each item for the forecast days. `--discount-file` turns
+`--discount` on, so it is the only option the website has to add for a scenario:
+
+```bash
+uv run python pipeline.py --as-of 2026-11-26 --discount
+uv run python pipeline.py --as-of 2026-11-26 --discount-file plan.tsv
+```
+
+`plan.tsv` is tab-separated, one row per item:
+
+| Column | Meaning |
+|---|---|
+| `sku` (or `asin`) | the item |
+| `discount_pct` | 0 to below 100: 0 is no discount, 30 is 30% off |
+| `site_code` | optional: only this site; empty means every site |
+| `postal_code` | optional: only customers there; empty means all of them |
+| `start_date`, `end_date` | optional, YYYY-MM-DD: only these days; empty means every forecast day |
+
+Items that are not in the file keep their last known discount. The models work per site, so the discount
+of one postal code counts by its share of the item's past units at that site.
+
+The price file that the website makes from discount schemes (percent or flat amount off) and price
+changes works too, under its own option name: `--future-prices scenario_prices.tsv`, with `asin`,
+`postal_code`, `ship_day`, `avg_our_price` and `avg_discount_amt`.
+
+Compare a scenario with a `--discount`
+run, not with a run without discounts: those are different models. A higher discount never lowers the
+forecast of a day by itself. Treat the size of the effect as an estimate: the discount on days without
+a sale is not known, and little changes above the discounts seen in the past. The output folder is
+named after the file, so give every scenario its own file name.
+
 ## Data rules
 
 - Input: one TSV row per shipment with `ship_day` (YYYY-MM-DD), `SKU` (or `asin`), `postal_code`
@@ -116,5 +155,5 @@ expect live.
 - Put client input files in `data/client/` and write results to `forecast_runs/`.
 - Holidays come from `data/external/holiday.tsv` (`ship_day`, `holiday_name`, `holiday_type`).
   Add the next year's holidays before forecasting into that year.
-- Price columns in the input are ignored: prices exist only on days with a sale, so they leak
-  the answer.
+- Prices are never a model input: they exist only on days with a sale, so they leak the answer.
+  `--discount` uses only the discount known before each day.

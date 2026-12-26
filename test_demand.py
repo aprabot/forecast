@@ -91,13 +91,19 @@ class PipelineTests(unittest.TestCase):
     def test_weather_box_not_ticked_on_the_website(self):
         self.assertEqual(self.run_both_models(str(CUTOFF.date()), website=True, ticked=False), [])
 
-    def run_both_models(self, folder, website=False, ticked=True):
-        """Run pipeline.py on made-up data; returns the weather flags the client model used."""
+    def test_discount_scenario_reaches_both_models(self):
+        used = self.run_both_models(f"{CUTOFF.date()}_discount-plan", website=True, ticked=False,
+                                    discount_file=True)
+        self.assertEqual(used, ["discount"])
+
+    def run_both_models(self, folder, website=False, ticked=True, discount_file=False):
+        """Run pipeline.py on made-up data; returns the weather and discount inputs the client
+        model used."""
         with tempfile.TemporaryDirectory() as d:
             path = {name: os.path.join(d, name + ".tsv")
                     for name in ("sales", "receipts", "inventory", "sku_site")}
             data = sales(skus=4).rename(columns={"postal_code": "Site_Code"})
-            upload = data.assign(postal_code="560001")
+            upload = data.assign(postal_code="560001", avg_our_price=80.0, avg_discount_amt=20.0)
             if website:         # headers and dates as the website writes an Excel upload
                 upload = upload.rename(columns={"SKU": "asin", "Site_Code": "site_code"})
                 upload["ship_day"] = upload["ship_day"].dt.strftime("%Y-%m-%d 00:00:00")
@@ -116,6 +122,11 @@ class PipelineTests(unittest.TestCase):
                               "temp_mean": np.arange(len(days)) % 40}
                              ).to_csv(path["weather"], sep="\t", index=False)
                 box = ("--weather", path["weather"])
+            if discount_file:
+                path["plan"] = os.path.join(d, "plan.tsv")
+                pd.DataFrame({"sku": ["SKU-00"], "discount_pct": [50]}).to_csv(
+                    path["plan"], sep="\t", index=False)
+                box += ("--discount-file", path["plan"])
             subprocess.run([sys.executable, pipeline.__file__, "--as-of", str(CUTOFF.date()),
                             "--horizon", "30", "--sales", path["sales"],
                             "--receipts-file", path["receipts"],
@@ -129,7 +140,7 @@ class PipelineTests(unittest.TestCase):
                          {"client": 28, "demand": 2})
         self.assertEqual(len(table), 8 * 30)
         self.assertTrue(table["forecast_units"].between(0, 20).all())
-        return [name for name in weights.iloc[:, 0] if name in weather.FLAGS]
+        return [name for name in weights.iloc[:, 0] if name in [*weather.FLAGS, "discount"]]
 
 
 if __name__ == "__main__":

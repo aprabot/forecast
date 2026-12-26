@@ -56,11 +56,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STOCKOUT_IDX: pd.MultiIndex | None = None
 # Set by --weather-flags: one column per flag, indexed by postal_code x ship_day.
 WEATHER: pd.DataFrame | None = None
+# Set by --discounts: discount known before each day, SKU x postal_code (rows) by day (columns).
+DISCOUNT: pd.DataFrame | None = None
 FEATURE_CACHE_DIR = os.path.join(HERE, "forecast_runs", "feature_cache")
 # Arguments that only affect what is done with the features, not the features themselves.
 _CACHE_IGNORE_ARGS = {"outdir", "backtest_out", "refresh_days", "best_iter", "explain",
                       "no_feature_cache", "feature_cache_dir",
-                      "train_min_stock", "train_stock_file", "weather_flags"}
+                      "train_min_stock", "train_stock_file", "weather_flags", "discounts"}
 
 
 def feature_cache_path(args) -> str:
@@ -158,8 +160,9 @@ def parse_ship_days(raw: pd.Series, source: str) -> pd.Series:
     return parsed.dt.normalize()
 
 
-def read_sales(path: str) -> pd.DataFrame:
-    """Shipments with ship_day, SKU, Site_Code, postal_code and shipped_units.
+def read_sales(path: str, prices: bool = False) -> pd.DataFrame:
+    """Shipments with ship_day, SKU, Site_Code, postal_code and shipped_units; with prices also
+    avg_our_price and avg_discount_amt.
 
     The website writes uploaded files with lower-case headers and the product as asin, so headers
     are matched in any case and sku, sku_id and asin all mean SKU.
@@ -167,13 +170,17 @@ def read_sales(path: str) -> pd.DataFrame:
     names = {"ship_day": "ship_day", "sku": "SKU", "sku_id": "SKU", "asin": "SKU",
              "site_code": "Site_Code", "postal_code": "postal_code",
              "shipped_units": "shipped_units"}
+    numbers = ["shipped_units"]
+    if prices:
+        numbers += ["avg_our_price", "avg_discount_amt"]
+        names.update({name: name for name in numbers})
     header = pd.read_csv(path, sep="\t", nrows=0).columns
     columns = {c: names[c.strip().lower()] for c in header if c.strip().lower() in names}
     missing = sorted(set(names.values()) - set(columns.values()))
     if missing or len(set(columns.values())) < len(columns):
         raise ValueError(f"{path}: " + (f"missing columns {missing}" if missing else
                                         f"repeated columns in {list(columns)}"))
-    text = {c: str for c, name in columns.items() if name != "shipped_units"}
+    text = {c: str for c, name in columns.items() if name not in numbers}
     sales = pd.read_csv(path, sep="\t", dtype=text, usecols=list(columns)).rename(columns=columns)
     sales["ship_day"] = parse_ship_days(sales["ship_day"], path)
     for name in ("SKU", "Site_Code", "postal_code"):
@@ -217,7 +224,8 @@ def load_and_aggregate(input_path: str) -> pd.DataFrame:
     df = df.dropna(subset=[DATE] + KEY + [TARGET])
     df = df[(df["ASIN"] != "") & (df["postal_code"] != "") & (df[TARGET] > 0)]
 
-    # Price columns are never used: they exist only on days with a sale, so they leak the target.
+    # Price columns are not used here: they exist only on days with a sale, so they leak the
+    # target. discount.py makes a discount input without that leak.
     agg = df.groupby(KEY + [DATE], as_index=False).agg({TARGET: "sum"})
     print(f"[load] aggregated to {len(agg):,} rows")
     return agg
@@ -424,6 +432,16 @@ def add_weather(frame: pd.DataFrame) -> None:
         frame[flag] = values[flag].to_numpy(dtype="int8")
 
 
+def add_discount(frame: pd.DataFrame) -> None:
+    """Add the discount known before each row's day to frame, in place."""
+    row = DISCOUNT.index.get_indexer(pd.MultiIndex.from_arrays(
+        [frame["ASIN"].astype(str), frame["postal_code"].astype(str)]))
+    column = DISCOUNT.columns.get_indexer(frame[DATE])
+    if (row < 0).any() or (column < 0).any():
+        raise ValueError(f"no discount for {int(((row < 0) | (column < 0)).sum())} row(s)")
+    frame["discount"] = DISCOUNT.to_numpy()[row, column]
+
+
 def feature_columns(df: pd.DataFrame) -> list[str]:
     return (
         [f"lag_{l}" for l in LAGS]
@@ -440,6 +458,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
         + ["ASIN", "postal_code"]
         + (REC_FEATS if USE_REC else [])
         + (list(WEATHER.columns) if WEATHER is not None else [])
+        + (["discount"] if DISCOUNT is not None else [])
     )
 
 
@@ -554,7 +573,10 @@ def train_lgb(train_df, feats, valid_df=None, num_boost_round=1500):
                              free_raw_data=False)
         valid_sets.append(dvalid)
         callbacks.append(lgb.early_stopping(stopping_rounds=100, verbose=False))
-    model = lgb.train(lgb_params(), dtrain, num_boost_round=num_boost_round,
+    params = lgb_params()
+    if "discount" in feats:            # more discount never lowers a prediction
+        params["monotone_constraints"] = [int(f == "discount") for f in feats]
+    model = lgb.train(params, dtrain, num_boost_round=num_boost_round,
                       valid_sets=valid_sets, callbacks=callbacks)
     return model
 
@@ -728,6 +750,8 @@ def recursive_forecast(model, dense_history, feats, start_day, end_day,
                         block = block.drop(columns=[pc])
         if WEATHER is not None:
             add_weather(block)
+        if DISCOUNT is not None:
+            add_discount(block)
         buf = pd.concat([buf, block], ignore_index=True)
         buf.attrs["origin"] = origin
 
@@ -1148,6 +1172,9 @@ def main():
     ap.add_argument("--receipts-mode", choices=["known", "past"], default="known",
                     help="known: test-period receipts are a known calendar (planned "
                          "inbound); past: no receipts assumed after each origin")
+    ap.add_argument("--discounts", default=None,
+                    help="Discount per SKU x postal_code and day, covering the history and every "
+                         "forecast day (written by baseline.py --discount)")
     ap.add_argument("--weather-flags", default=None,
                     help="TSV of weather flags per postal_code and ship_day, covering the history "
                          "and every forecast day (written by baseline.py --weather)")
@@ -1237,6 +1264,10 @@ def main():
     if args.weather_flags:              # after the cache: other weather, same cached features
         WEATHER = load_weather_flags(args.weather_flags)
         add_weather(feat_df)
+    global DISCOUNT
+    if args.discounts:
+        DISCOUNT = pd.read_pickle(args.discounts)
+        add_discount(feat_df)
     feats = feature_columns(feat_df)
     print(f"[features] {len(feats)} features: "
           f"{[display_column_name(feature) for feature in feats]}")
