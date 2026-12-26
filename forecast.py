@@ -40,6 +40,7 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 import lightgbm as lgb
 
+import saved_models
 from mem_utils import reduce_mem_usage
 
 # --------------------------------------------------------------------------- #
@@ -62,7 +63,8 @@ FEATURE_CACHE_DIR = os.path.join(HERE, "forecast_runs", "feature_cache")
 # Arguments that only affect what is done with the features, not the features themselves.
 _CACHE_IGNORE_ARGS = {"outdir", "backtest_out", "refresh_days", "best_iter", "explain",
                       "no_feature_cache", "feature_cache_dir",
-                      "train_min_stock", "train_stock_file", "weather_flags", "discounts"}
+                      "train_min_stock", "train_stock_file", "weather_flags", "discounts",
+                      "model_dir"}
 
 
 def feature_cache_path(args) -> str:
@@ -1040,10 +1042,27 @@ def planned_receipts_calendar(receipts: pd.DataFrame, dense: pd.DataFrame,
     return cal[KEY + [DATE] + REC_RAW].reset_index(drop=True)
 
 
+def train_final(df, feats, best_iter):
+    """The model of the forward forecast: trained on all history."""
+    return train_lgb(trainable_rows(df), feats, valid_df=None, num_boost_round=max(best_iter, 200))
+
+
+def saved_model_path(df, feats, args):
+    """File of the forward model in --model-dir, named after everything that shapes it."""
+    rows = trainable_rows(df)[[DATE, TARGET, *feats]]
+    categories = [list(rows[c].cat.categories) for c in rows.select_dtypes("category")]
+    key = saved_models.fingerprint(rows, categories, df[DATE].max(), args.backtest_days,
+                                   args.best_iter, lgb_params(),
+                                   saved_models.source_fingerprint(os.path.abspath(__file__)))
+    return os.path.join(args.model_dir, f"client_{key}.txt")
+
+
 def forecast_future(df, feats, horizon, best_iter, out_path,
                     explain=False, explain_path=None, calibrate=False,
-                    holiday_calendar=None, receipts_calendar=None):
+                    holiday_calendar=None, receipts_calendar=None, model=None):
     """Refit on all history, then roll forward `horizon` days recursively.
+
+    model (optional): a model already trained on all history, instead of the refit.
 
     explain (optional): also compute and write real per-feature contribution
     data (top 5 per SKU x postal_code x day) to explain_path — see
@@ -1057,9 +1076,8 @@ def forecast_future(df, feats, horizon, best_iter, out_path,
 
     receipts_calendar (optional): planned deliveries from planned_receipts_calendar().
     """
-    train_full = trainable_rows(df)
-    model = train_lgb(train_full, feats, valid_df=None,
-                      num_boost_round=max(best_iter, 200))
+    if model is None:
+        model = train_final(df, feats, best_iter)
     last_day = df[DATE].max()
 
     calibrate_factor = 1.0
@@ -1172,6 +1190,7 @@ def main():
     ap.add_argument("--receipts-mode", choices=["known", "past"], default="known",
                     help="known: test-period receipts are a known calendar (planned "
                          "inbound); past: no receipts assumed after each origin")
+    saved_models.add_argument(ap)
     ap.add_argument("--discounts", default=None,
                     help="Discount per SKU x postal_code and day, covering the history and every "
                          "forecast day (written by baseline.py --discount)")
@@ -1272,7 +1291,14 @@ def main():
     print(f"[features] {len(feats)} features: "
           f"{[display_column_name(feature) for feature in feats]}")
 
-    if args.best_iter is not None:
+    model, model_path = None, None
+    if args.model_dir and not args.train_end:
+        model_path = saved_model_path(feat_df, feats, args)
+        model = saved_models.load(model_path)
+    if model is not None:
+        best_iter = model.num_trees()
+        print(f"[models] using the saved model {model_path} ({best_iter} rounds), no training")
+    elif args.best_iter is not None:
         best_iter = args.best_iter
         print(f"[config] skipping backtest — using given --best-iter {best_iter}")
     elif args.train_end:
@@ -1286,11 +1312,15 @@ def main():
 
     if not args.train_end:
         out_path = os.path.join(args.outdir, "forecast_output.tsv")
+        if model_path and model is None:
+            model = train_final(feat_df, feats, best_iter)
+            saved_models.save(model, model_path, best_iter)
+            print(f"[models] saved the model to {model_path}")
         forecast_future(feat_df, feats, args.horizon, best_iter, out_path,
                         explain=args.explain,
                         calibrate=args.calibrate,
                         holiday_calendar=holiday_calendar,
-                        receipts_calendar=planned_receipts)
+                        receipts_calendar=planned_receipts, model=model)
 
 
 if __name__ == "__main__":

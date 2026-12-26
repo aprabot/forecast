@@ -54,6 +54,7 @@ import sys
 import pandas as pd
 
 import discount
+import saved_models
 import weather
 from forecast import read_sales
 
@@ -271,6 +272,7 @@ def main():
                          "deviation earlier or later")
     weather.add_arguments(ap)
     discount.add_arguments(ap)
+    saved_models.add_argument(ap)
     ap.add_argument("--sales", default=os.path.join(DATA, "with_price.tsv"))
     ap.add_argument("--receipts-file", default=os.path.join(DATA, "receipts.tsv"))
     ap.add_argument("--inventory-file", default=os.path.join(DATA, "inventory.tsv"),
@@ -293,6 +295,8 @@ def main():
             ap.error("--lead-time-days must be 0 or more")
     weather.check_arguments(ap, args, backtest=args.mode == "backtest")
     discount.check_arguments(ap, args, backtest=args.mode == "backtest")
+    if args.mode == "backtest" and args.model_dir:
+        ap.error("--model-dir is for forecast")
     if args.mode == "forecast" and not args.as_of:
         ap.error("forecast needs --as-of")
 
@@ -340,6 +344,7 @@ def main():
     run(base + forecast_args(deliveries, args.inventory_file, known)
         + weather_args(args, args.as_of, out, args.horizon)
         + discount_args(args, args.as_of, out, args.horizon)
+        + (["--model-dir", os.path.abspath(args.model_dir)] if args.model_dir else [])
         + ["--as-of", args.as_of, "--horizon", str(args.horizon), "--outdir", out], out + ".log")
     print(f"[baseline] forecast written under {out}")
 

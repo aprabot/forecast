@@ -33,6 +33,7 @@ import pandas as pd
 
 import baseline
 import discount
+import saved_models
 import weather
 from forecast import load_holiday_calendar, parse_ship_days
 
@@ -105,11 +106,13 @@ def flags_by_pair(flags, matrix, calendar):
     return lambda day: {name: table[day][column] for name, table in values.items()}
 
 
-def predict_demand(matrix, holidays, first_day, last_day, flags=None, discounts=None):
+def predict_demand(matrix, holidays, first_day, last_day, flags=None, discounts=None,
+                   model_dir=None):
     """Forecast for days first_day..last_day after the last column of `matrix` (pairs x days).
 
     flags: weather flags per site and day (weather.load_flags), or None.
     discounts: discount per pair and day (discount.load_discounts), or None.
+    model_dir: folder of saved models (saved_models.py), or None to always train.
     """
     units = matrix.to_numpy(dtype=float)
     cutoff = units.shape[1] - 1
@@ -132,12 +135,17 @@ def predict_demand(matrix, holidays, first_day, last_day, flags=None, discounts=
         f = f.assign(weekday=weekday[day], holiday=holiday[day], **weather_on(day))
         return f if discounts is None else f.assign(discount=discounts[:, day])
 
-    known = {o: features_at(units, o, sku, site) for o in range(MIN_HISTORY_DAYS - 1, cutoff + 1)}
-    out = np.zeros((len(units), last_day - first_day + 1))
-    for ahead in range(first_day, last_day + 1):
+    known = {}
+
+    def features(origin):
+        if origin not in known:
+            known[origin] = features_at(units, origin, sku, site)
+        return known[origin]
+
+    def train(ahead):
         x, y, offset = [], [], []
         for origin in range(MIN_HISTORY_DAYS - 1, cutoff - ahead + 1):
-            f, level, seen = known[origin]
+            f, level, seen = features(origin)
             day = origin + ahead
             sold = units[seen, day]
             growth = sold.sum() / max(level[seen].sum(), 1e-9)
@@ -152,18 +160,40 @@ def predict_demand(matrix, holidays, first_day, last_day, flags=None, discounts=
                            init_score=np.concatenate(offset), categorical_feature=["SKU", "site"])
         params = PARAMS if discounts is None else {
             **PARAMS, "monotone_constraints": [int(c == "discount") for c in x[0].columns]}
-        model = lgb.train(params, data, ROUNDS)
-        f, level, seen = known[cutoff]
+        return lgb.train(params, data, ROUNDS)
+
+    folder = None
+    if model_dir:                       # named after the history only, not the forecast days
+        history = None if flags is None else (flags[flags["ship_day"] <= matrix.columns[-1]]
+                                              .sort_values(["postal_code", "ship_day"]))
+        folder = os.path.join(model_dir, "demand_" + saved_models.fingerprint(
+            units, list(matrix.index), weekday[:cutoff + 1], holiday[:cutoff + 1], history,
+            None if discounts is None else discounts[:, :cutoff + 1], PARAMS, ROUNDS,
+            saved_models.source_fingerprint(os.path.abspath(__file__))))
+    out, loaded = np.zeros((len(units), last_day - first_day + 1)), 0
+    f, level, seen = features(cutoff)
+    for ahead in range(first_day, last_day + 1):
+        path = os.path.join(folder, f"day_{ahead}.txt") if folder else None
+        model = saved_models.load(path) if folder else None
+        loaded += model is not None
+        if model is None:
+            model = train(ahead)
+            if folder:
+                saved_models.save(model, path, ROUNDS)
         day = cutoff + ahead
         raw = model.predict(with_day(f, day), raw_score=True)
         out[:, ahead - first_day] = np.exp(raw) * level * seen
+    if folder:
+        print(f"[models] {loaded} of {out.shape[1]} demand models loaded from {folder}, "
+              f"{out.shape[1] - loaded} trained and saved")
     return pd.DataFrame(out, index=matrix.index, columns=calendar[cutoff + first_day:])
 
 
-def forecast_table(sales, holidays, cutoff, first_day, last_day, flags=None, discounts=None):
+def forecast_table(sales, holidays, cutoff, first_day, last_day, flags=None, discounts=None,
+                   model_dir=None):
     """One row per SKU x site x day, for days first_day..last_day after the cut-off."""
     forecast = predict_demand(daily_matrix(sales, cutoff), holidays, first_day, last_day,
-                              flags, discounts)
+                              flags, discounts, model_dir)
     table = forecast.rename_axis(columns="ship_day").stack().rename("forecast_units")
     return table.reset_index()[KEYS + ["ship_day", "forecast_units"]]
 
@@ -192,6 +222,7 @@ def main():
     ap.add_argument("--holidays", default=HOLIDAYS)
     weather.add_arguments(ap)
     discount.add_arguments(ap)
+    saved_models.add_argument(ap)
     ap.add_argument("--outdir", default=os.path.join(baseline.HERE, "forecast_runs", "demand"))
     args = ap.parse_args()
     date = args.train_end if args.mode == "backtest" else args.as_of
@@ -200,6 +231,8 @@ def main():
                  else "forecast needs --as-of")
     weather.check_arguments(ap, args, backtest=args.mode == "backtest")
     discount.check_arguments(ap, args, backtest=args.mode == "backtest")
+    if args.mode == "backtest" and args.model_dir:
+        ap.error("--model-dir is for forecast")
     if not 1 <= args.first_day <= args.horizon:
         ap.error("--first-day must be between 1 and --horizon")
 
@@ -216,7 +249,7 @@ def main():
         flags = weather.load_flags(args, cutoff, horizon)
         discounts = discount.load_discounts(args, cutoff, horizon)
         table = forecast_table(sales, holidays, cutoff, args.first_day, args.horizon, flags,
-                               discounts)
+                               discounts, args.model_dir)
     except ValueError as err:
         sys.exit(f"[demand] {err}")
     suffix = discount.run_suffix(args) + weather.run_suffix(args)

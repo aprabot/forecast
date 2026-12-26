@@ -12,7 +12,8 @@ Writes forecast_runs/pipeline/<as-of>/forecast.tsv: SKU, postal_code (site code)
 forecast_units, model. The --planned-deliveries, --lead-time-days and --arrival options are those
 of baseline.py and only change the client part. --weather, --temperature and --rain (weather.py)
 and --discount and --discount-file (discount.py) apply to both models; the output folder then gets
-a suffix, so scenarios can be compared.
+a suffix, so scenarios can be compared. With --model-dir (saved_models.py) both models are trained
+once and reused by later scenarios of the same data.
 """
 import argparse
 import os
@@ -24,6 +25,7 @@ import pandas as pd
 import baseline
 import demand
 import discount
+import saved_models
 import weather
 
 CLIENT_DAYS = 28
@@ -53,6 +55,7 @@ def main():
     ap.add_argument("--arrival", choices=["expected", "early", "late"], default="expected")
     weather.add_arguments(ap)
     discount.add_arguments(ap)
+    saved_models.add_argument(ap)
     ap.add_argument("--sales", default=os.path.join(baseline.DATA, "with_price.tsv"))
     ap.add_argument("--receipts-file", default=os.path.join(baseline.DATA, "receipts.tsv"))
     ap.add_argument("--inventory-file", default=os.path.join(baseline.DATA, "inventory.tsv"))
@@ -77,6 +80,8 @@ def main():
         start += ["--discount"]
     if args.discount_file:
         start += ["--discount-file", args.discount_file]
+    if args.model_dir:
+        start += ["--model-dir", args.model_dir]
     client = [*start, *files, "--outdir", os.path.join(out, "client"),
               "--horizon", str(CLIENT_DAYS), "--receipts-file", args.receipts_file,
               "--inventory-file", args.inventory_file, "--arrival", args.arrival]
