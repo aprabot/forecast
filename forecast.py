@@ -636,10 +636,44 @@ MONTHLY_BIAS_CURVE = [1.239, 1.306, 1.316, 1.346, 1.479,
                       1.553, 1.567, 1.486, 1.499, 1.550, 1.629, 1.623]
 
 
-def recursive_forecast(model, dense_history, feats, start_day, end_day,
-                       best_iter, known_calendar=None,
-                       explain=False, calibrate_factor=1.0,
+# Series per pass of the day-by-day forecast. Every feature is computed within one series (plus the
+# calendar), and LightGBM maps categories by value, so forecasting a few series at a time gives the
+# same numbers while the working buffer, rebuilt every day, stays small. 0 = all series at once.
+FORECAST_SERIES_CHUNK = int(os.environ.get("FORECAST_SERIES_CHUNK", "500"))
+
+
+def recursive_forecast(model, dense_history, feats, start_day, end_day, best_iter,
+                       known_calendar=None, explain=False, calibrate_factor=1.0,
                        holiday_calendar=None):
+    """recursive_forecast_series() over groups of FORECAST_SERIES_CHUNK series, joined again."""
+    keys = dense_history[KEY].drop_duplicates().reset_index(drop=True)
+    size = FORECAST_SERIES_CHUNK
+    if size <= 0 or len(keys) <= size:
+        return recursive_forecast_series(model, dense_history, feats, start_day, end_day, best_iter,
+                                         known_calendar, explain, calibrate_factor, holiday_calendar)
+    origin = dense_history.attrs.get("origin", dense_history[DATE].min())
+    attrs = dict(dense_history.attrs, origin=origin)
+    rows, explain_out = [], ({} if explain else None)
+    for start in range(0, len(keys), size):
+        part = keys.iloc[start:start + size]
+        hist = dense_history.merge(part, on=KEY, how="inner")
+        hist.attrs.update(attrs)
+        cal = known_calendar.merge(part, on=KEY, how="inner") if known_calendar is not None else None
+        fc, ex = recursive_forecast_series(model, hist, feats, start_day, end_day, best_iter,
+                                           cal, explain, calibrate_factor, holiday_calendar)
+        rows.append(fc)
+        if explain and ex:
+            explain_out.update(ex)
+        del hist, cal
+    print(f"[forecast] {len(keys):,} series forecast in groups of {size}")
+    out = pd.concat(rows, ignore_index=True).sort_values([DATE] + KEY, kind="stable").reset_index(drop=True)
+    return out, explain_out
+
+
+def recursive_forecast_series(model, dense_history, feats, start_day, end_day,
+                              best_iter, known_calendar=None,
+                              explain=False, calibrate_factor=1.0,
+                              holiday_calendar=None):
     """Roll the model forward day-by-day from start_day..end_day inclusive.
 
     Each day's prediction is written back into the history so it feeds the
