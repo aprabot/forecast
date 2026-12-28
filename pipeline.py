@@ -14,6 +14,8 @@ of baseline.py and only change the client part. --weather, --temperature and --r
 and --discount and --discount-file (discount.py) apply to both models; the output folder then gets
 a suffix, so scenarios can be compared. With --model-dir (saved_models.py) both models are trained
 once and reused by later scenarios of the same data.
+With --stock-file (stock_plan.py) the stock needed and the units to order per SKU x site are written
+next to the forecast, as stock_plan.tsv and stock_plan.json. The forecast itself does not change.
 """
 import argparse
 import os
@@ -26,6 +28,7 @@ import baseline
 import demand
 import discount
 import saved_models
+import stock_plan
 import weather
 
 CLIENT_DAYS = 28
@@ -56,6 +59,7 @@ def main():
     weather.add_arguments(ap)
     discount.add_arguments(ap)
     saved_models.add_argument(ap)
+    stock_plan.add_arguments(ap)
     ap.add_argument("--sales", default=os.path.join(baseline.DATA, "with_price.tsv"))
     ap.add_argument("--receipts-file", default=os.path.join(baseline.DATA, "receipts.tsv"))
     ap.add_argument("--inventory-file", default=os.path.join(baseline.DATA, "inventory.tsv"))
@@ -64,6 +68,7 @@ def main():
     args = ap.parse_args()
     weather.check_arguments(ap, args)
     discount.check_arguments(ap, args)
+    stock_plan.check_arguments(ap, args)
     if args.horizon <= CLIENT_DAYS:
         ap.error(f"--horizon must be more than {CLIENT_DAYS}; use baseline.py for the client "
                  "model alone")
@@ -91,8 +96,10 @@ def main():
         name += "_planned" + ("" if args.arrival == "expected" else f"_{args.arrival}")
     if args.lead_time_days is not None:
         client += ["--lead-time-days", args.lead_time_days]
+    # The stock plan needs demand without a stock limit from the first day on.
+    first_day = 1 if args.stock_file else CLIENT_DAYS + 1
     later = [*start, *files, "--outdir", os.path.join(out, "demand"),
-             "--first-day", str(CLIENT_DAYS + 1), "--horizon", str(args.horizon)]
+             "--first-day", str(first_day), "--horizon", str(args.horizon)]
     for script, options in (("baseline.py", client), ("demand.py", later)):
         code = subprocess.call([sys.executable, os.path.join(baseline.HERE, script), *options])
         if code:
@@ -102,12 +109,22 @@ def main():
                          dtype={key: str for key in demand.KEYS}, parse_dates=["ship_day"])
              for folder, run in (("client", name + suffix),
                                  ("demand", f"forecast_{args.as_of}{suffix}"))]
-    table = join_forecasts(*parts, as_of, args.horizon)
+    client_table, demand_table = parts
+    later_days = demand_table["ship_day"] > as_of + pd.Timedelta(days=CLIENT_DAYS)
+    table = join_forecasts(client_table, demand_table[later_days], as_of, args.horizon)
     path = os.path.join(out, "forecast.tsv")
     table.to_csv(path, sep="\t", index=False)
     week = (table["ship_day"] - as_of).dt.days.sub(1) // 7 + 1
     print(table.groupby([week.rename("week"), "model"])["forecast_units"].sum().round().to_string())
     print(f"[pipeline] wrote {path}")
+    if args.stock_file:
+        try:
+            plan = stock_plan.make_plan(demand.load_sales(args.sku_site_file), demand_table,
+                                        args.stock_file, args.receipts_file, as_of,
+                                        args.lead_time_cap, args.planned_deliveries)
+        except ValueError as err:
+            sys.exit(f"[stock] {err}")
+        stock_plan.write(*plan, out)
 
 
 if __name__ == "__main__":

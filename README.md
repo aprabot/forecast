@@ -166,6 +166,54 @@ environment: another system can round the training data differently and would th
 
 The files list item codes: keep them as private as the sales data. Old models are never deleted.
 
+## Stock plan
+
+`--stock-file FILE` on `pipeline.py` also works out the stock needed and the units to order for every
+SKU x site and day. It is off by default, and the forecast itself does not change.
+
+```bash
+uv run python pipeline.py --as-of 2026-11-26 --stock-file stock.csv
+```
+
+`stock.csv` (or TSV) is the file of the website's stock upload:
+
+| Column | Meaning |
+|---|---|
+| `sku`, `site_code` | the item and the site, spelled as in the sales file |
+| `on_hand` | units in stock |
+| `as_of` | day of the count, YYYY-MM-DD. Without it, the count is taken as of `--as-of` |
+| `in_transit`, `open_po` | optional units on the way, arriving one lead time after the count |
+
+Only the newest count in the file is used. An older count is brought up to date with the sales and
+receipts since. `--planned-deliveries` replaces `in_transit` and `open_po`.
+
+- **Lead time**: average days between deliveries of the SKU in `receipts.tsv`, at most 60
+  (`--lead-time-cap`). A SKU with fewer than two deliveries gets the median of its vendor.
+- **Stock needed**: daily demand x lead time / 2 + safety stock.
+- **Order target**: daily demand x lead time + safety stock.
+- **To order**: order target - future stock - units on the way.
+- **Safety stock**: Z x sqrt(lead time x sd_demand^2 + daily demand^2 x sd_lead_time^2), for stock
+  availability of 50%, 75% and 90%.
+
+Demand is half the demand model from day 1 and half the mean of the last 30 days. The client model is
+not used, because it is held down by low stock.
+
+The results are next to `forecast.tsv`: `stock_plan.tsv` has one row per SKU x site, and
+`stock_plan.json` is for the website:
+
+| Field | Meaning |
+|---|---|
+| `schema_version`, `stock_counted_on`, `lead_time_cap`, `service_levels` | settings |
+| `days` | the days of the lists below. The last 59 forecast days have no full lead time left |
+| `doubtful_sites` | sites counted as empty that sold in the last 28 days: check the count |
+| `items[]` | one per `sku` x `site_code`: `on_hand`, `on_order`, `lead_time`, `lead_time_uncapped`, `lead_time_source` (`own`, `vendor` or `all`), `sold_before` |
+| only if `sold_before` | `daily_demand`, `demand_28d`, `stockout_date`, `future_stock[]`, `levels` |
+| `levels["50"]`, `["75"]`, `["90"]` | `to_order` on the first day, `order_date` and `order_date_units`, `stock_needed[]`, `order_target[]` |
+
+Limits: the days between deliveries say how often stock comes, not how long a supplier takes. An item
+that never sold at a site has no forecast, so nothing is ordered for it. The forecast can be too high
+after a sales peak, and then so are the orders. Treat stockout dates as a rough guide.
+
 ## Data rules
 
 - Input: one TSV row per shipment with `ship_day` (YYYY-MM-DD), `SKU` (or `asin`), `postal_code`
